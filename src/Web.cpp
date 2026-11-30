@@ -7,6 +7,8 @@
 #include "AsyncJson.h"
 #include "AudioPlayer.h"
 #include "Battery.h"
+#include "Bluetooth.h"
+#include "Button.h"
 #include "Cmd.h"
 #include "Common.h"
 #include "ESPAsyncWebServer.h"
@@ -16,26 +18,30 @@
 #include "HallEffectSensor.h"
 #include "Led.h"
 #include "Log.h"
+#include "MediaHub.h"
 #include "MemX.h"
 #include "Mqtt.h"
 #include "Rfid.h"
+#include "RfidPn5180.h"
 #include "RotaryEncoder.h"
 #include "SdCard.h"
 #include "System.h"
 #include "Wlan.h"
 #include "freertos/ringbuf.h"
-#include "revision.h"
+#include "gitrevision.h"
+#include "platforminfo.h"
 #include "soc/timer_group_reg.h"
 #include "soc/timer_group_struct.h"
 
 #include <Update.h>
 #include <WiFi.h>
+#include <atomic>
 #include <esp_task_wdt.h>
 #include <nvs.h>
 
 typedef struct {
-	char nvsKey[13];
-	char nvsEntry[275];
+	char nvsKey[cardIdStringSize];
+	char nvsEntry[512];
 } nvs_t;
 
 AsyncWebServer wServer(80);
@@ -44,28 +50,30 @@ AsyncEventSource events("/events");
 
 static bool webserverStarted = false;
 
-#ifdef BOARD_HAS_PSRAM
 static const uint32_t start_chunk_size = 16384; // bigger chunks increase write-performance to SD-Card
-#else
-static const uint32_t start_chunk_size = 4096; // save memory if no PSRAM is available
-#endif
+static constexpr uint32_t nr_of_buffers = 2; // at least two buffers. No speed improvement yet with more than two. Kept at 2 to save ~16KB heap during uploads.
 
-static constexpr uint32_t nr_of_buffers = 2; // at least two buffers. No speed improvement yet with more than two.
-static constexpr size_t retry_count = 2; // how often we retry is a malloc fails (also the times we halfe the chunk_size)
+static constexpr size_t retry_count = 3; // how often we retry is a malloc fails (also the times we halfe the chunk_size)
 
 uint8_t *buffer[nr_of_buffers];
 size_t chunk_size;
-volatile uint32_t size_in_buffer[nr_of_buffers];
-volatile bool buffer_full[nr_of_buffers];
+std::atomic<uint32_t> size_in_buffer[nr_of_buffers];
+std::atomic<bool> buffer_full[nr_of_buffers];
 uint32_t index_buffer_write = 0;
 uint32_t index_buffer_read = 0;
 
 static SemaphoreHandle_t explorerFileUploadFinished;
 static TaskHandle_t fileStorageTaskHandle;
+static std::atomic<bool> uploadAborted = false;
 
 void Web_DumpSdToNvs(const char *_filename);
 static void handleUpload(AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len, bool final);
-static void explorerHandleFileUpload(AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len, bool final);
+// Raw (non-multipart) request body: one PUT/POST per file, the target path
+// (folder + filename) travels in the "path" query param since a raw body
+// carries no per-part filename. The client is responsible for looping over
+// multiple files sequentially - see the double-buffer/writer-task machinery
+// below, which only supports one upload in flight at a time.
+static void explorerHandleFileUpload(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total);
 static void explorerHandleFileStorageTask(void *parameter);
 static void explorerHandleListRequest(AsyncWebServerRequest *request);
 static void explorerHandleDownloadRequest(AsyncWebServerRequest *request);
@@ -75,16 +83,25 @@ static void explorerHandleRenameRequest(AsyncWebServerRequest *request);
 static void explorerHandleAudioRequest(AsyncWebServerRequest *request);
 static void handleTrackProgressRequest(AsyncWebServerRequest *request);
 static void handleGetSavedSSIDs(AsyncWebServerRequest *request);
+static void handleGetWifiStatus(AsyncWebServerRequest *request);
+static void handlePostWifiTest(AsyncWebServerRequest *request, JsonVariant &json);
 static void handlePostSavedSSIDs(AsyncWebServerRequest *request, JsonVariant &json);
 static void handleDeleteSavedSSIDs(AsyncWebServerRequest *request);
 static void handleGetActiveSSID(AsyncWebServerRequest *request);
 static void handleGetWiFiConfig(AsyncWebServerRequest *request);
 static void handlePostWiFiConfig(AsyncWebServerRequest *request, JsonVariant &json);
 static void handleCoverImageRequest(AsyncWebServerRequest *request);
+static void handleBluetoothScanRequest(AsyncWebServerRequest *request);
+static void handleBluetoothStatusRequest(AsyncWebServerRequest *request);
+static void handleBluetoothResultsRequest(AsyncWebServerRequest *request);
+static void handleBluetoothConnectRequest(AsyncWebServerRequest *request, JsonVariant &json);
 static void handleWiFiScanRequest(AsyncWebServerRequest *request);
 static void handleGetRFIDRequest(AsyncWebServerRequest *request);
 static void handlePostRFIDRequest(AsyncWebServerRequest *request, JsonVariant &json);
 static void handleDeleteRFIDRequest(AsyncWebServerRequest *request);
+static void handleGetMediaHubServers(AsyncWebServerRequest *request);
+static void handlePostMediaHubServers(AsyncWebServerRequest *request, JsonVariant &json);
+static void handleDeleteMediaHubServers(AsyncWebServerRequest *request);
 static void handleGetInfo(AsyncWebServerRequest *request);
 static void handleGetSettings(AsyncWebServerRequest *request);
 static void handlePostSettings(AsyncWebServerRequest *request, JsonVariant &json);
@@ -94,8 +111,22 @@ static void handleDebugRequest(AsyncWebServerRequest *request);
 
 static void onWebsocketEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len);
 static void settingsToJSON(JsonObject obj, const String section);
-static bool JSONToSettings(JsonObject obj);
+static WebsocketCodeType JSONToSettings(JsonObject obj);
 static void webserverStart(void);
+
+static String slixPrivacyPasswordToHex(const SlixPrivacyPassword &password) {
+	char hex[9];
+	snprintf(hex, sizeof(hex), "%02X%02X%02X%02X", password[0], password[1], password[2], password[3]);
+	return String(hex);
+}
+
+static SlixPrivacyPassword slixPrivacyPasswordFromPrefs(void) {
+	SlixPrivacyPassword password = SLIX_PRIVACY_PASSWORD_DEFAULT;
+	if (gPrefsRfid.getBytesLength(SLIX_PRIVACY_PASSWORD_NVS_KEY) == password.size()) {
+		gPrefsRfid.getBytes(SLIX_PRIVACY_PASSWORD_NVS_KEY, password.data(), password.size());
+	}
+	return password;
+}
 
 // IPAddress converters, for a description see: https://arduinojson.org/news/2021/05/04/version-6-18-0/
 void convertFromJson(JsonVariantConst src, IPAddress &dst) {
@@ -180,16 +211,19 @@ static void serveProgmemFiles(const String &uri, const String &contentType, cons
 	wServer.on(uri.c_str(), HTTP_GET, [contentType, content, len](AsyncWebServerRequest *request) {
 		AsyncWebServerResponse *response;
 
-		// const bool etag = request->hasHeader("if-None-Match") && request->getHeader("if-None-Match")->value().equals(gitRevShort);
-		const bool etag = false;
+		const bool etag = request->hasHeader("If-None-Match") && request->getHeader("If-None-Match")->value().equals(gitRevShort);
 		if (etag) {
 			response = request->beginResponse(304);
 		} else {
 			response = request->beginResponse(200, contentType, content, len);
 			response->addHeader("Content-Encoding", "gzip");
 		}
-		// response->addHeader("Cache-Control", "public, max-age=31536000, immutable");
-		// response->addHeader("ETag", gitRevShort);		// use git revision as digest
+		// no-cache (not "no-store"): browser may keep a local copy, but must always revalidate via ETag
+		// before using it. That way repeat loads cost only a small conditional request (304 if unchanged),
+		// while a firmware update (new gitRevShort) is picked up immediately instead of serving a stale
+		// cached copy for the "immutable"/long-max-age duration.
+		response->addHeader("Cache-Control", "no-cache");
+		response->addHeader("ETag", gitRevShort); // use git revision as digest
 		request->send(response);
 	});
 }
@@ -243,15 +277,16 @@ bool listNVSKeys(const char *_namespace, void *data, bool (*callback)(const char
 	while (res == ESP_OK) {
 		nvs_entry_info_t info;
 		nvs_entry_info(it, &info);
-		// some basic sanity check
 		if (isNumber(info.key)) {
 			if (!callback(info.key, data)) {
+				nvs_release_iterator(it);
 				return false;
 			}
 		}
 		// finished, NEXT
 		res = nvs_entry_next(&it);
 	}
+	nvs_release_iterator(it);
 #else
 	nvs_iterator_t it = nvs_entry_find(partname, _namespace, NVS_TYPE_ANY);
 	if (it == nullptr) {
@@ -264,6 +299,7 @@ bool listNVSKeys(const char *_namespace, void *data, bool (*callback)(const char
 		// some basic sanity checks
 		if (isNumber(info.key)) {
 			if (!callback(info.key, data)) {
+				nvs_release_iterator(it);
 				return false;
 			}
 		}
@@ -330,7 +366,7 @@ static void handleWiFiScanRequest(AsyncWebServerRequest *request) {
 			json += ",\"channel\":" + String(WiFi.channel(i));
 			json += ",\"secure\":" + String(WiFi.encryptionType(i));
 			json += ",\"quality\":" + String(quality); // WiFi strength in percent
-			json += ",\"wico\":\"w" + String(int(round(map(quality, 0, 100, 1, 4)))) + "\""; // WiFi strength icon ("w1"-"w4")
+			json += ",\"wico\":\"w" + String(map(quality, 0, 100, 1, 4)) + "\""; // WiFi strength icon ("w1"-"w4")
 			json += ",\"pico\":\"" + String((WIFI_AUTH_OPEN == WiFi.encryptionType(i)) ? "" : "pw") + "\""; // auth icon ("p1" for secured)
 			json += "}";
 		}
@@ -352,6 +388,25 @@ void Web_Cyclic(void) {
 		// cleanup closed/deserted websocket clients once per second
 		lastCleanupClientsTimestamp = millis();
 		ws.cleanupClients();
+	}
+}
+
+void Web_Exit(void) {
+	esp_task_wdt_reset();
+	if (webserverStarted) {
+		// Gracefully abort active file storage task if running
+		if (fileStorageTaskHandle != NULL) {
+			uploadAborted = true;
+			xTaskNotify(fileStorageTaskHandle, 2u, eSetValueWithOverwrite);
+			// Wait for the task to exit and close open file handles
+			uint32_t startWait = millis();
+			while (fileStorageTaskHandle != NULL && (millis() - startWait < 2000)) {
+				vTaskDelay(pdMS_TO_TICKS(50));
+			}
+		}
+		Log_Println("shutdown webserver..", LOGLEVEL_NOTICE);
+		wServer.end();
+		webserverStarted = false;
 	}
 }
 // handle not found
@@ -376,32 +431,53 @@ void webserverStart(void) {
 		wServer.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
 			AsyncWebServerResponse *response;
 
-			// const bool etag = request->hasHeader("if-None-Match") && request->getHeader("if-None-Match")->value().equals(gitRevShort);
-			const bool etag = false;
-			if (etag) {
-				response = request->beginResponse(304);
-			} else {
-				if (WiFi.getMode() == WIFI_STA) {
-					// serve management.html in station-mode
+			// ETag is tied to the firmware build (gitRevShort), so it must only gate the firmware-embedded
+			// management_html_BIN response below - never the user-provided SD-card index.htm, whose content
+			// can change independently of the firmware (a stale 304 would then serve an outdated cached
+			// copy of the user's own custom page).
+			const bool etag = request->hasHeader("If-None-Match") && request->getHeader("If-None-Match")->value().equals(gitRevShort);
+
+			// management.html's frontend libraries are embedded rather than loaded from a CDN (see
+			// html/vendor/), so it no longer *needs* internet access - but AP-mode is typically reached
+			// through the OS's captive-portal mini-browser (e.g. iOS's Captive Network Assistant), which
+			// is a constrained sandbox: fixed small viewport, often no/partial WebSocket support, and a
+			// load-time budget the heavy Bootstrap/jQuery/jstree/WebSocket app can exceed - causing the OS
+			// to report the connection attempt as failed. So AP-mode keeps serving the minimal,
+			// framework-free accesspoint.html, which is known to work reliably in that sandbox.
+			if (WiFi.getMode() == WIFI_STA) {
+				// serve management.html in station-mode
 #ifdef NO_SDCARD
-					response = request->beginResponse(200, "text/html", (const uint8_t *) management_BIN, sizeof(management_BIN));
-					response->addHeader("Content-Encoding", "gzip");
-#else
-					if (gFSystem.exists("/.html/index.htm")) {
-						response = request->beginResponse(gFSystem, "/.html/index.htm", "text/html", false);
-					} else {
-						response = request->beginResponse(200, "text/html", (const uint8_t *) management_BIN, sizeof(management_BIN));
-						response->addHeader("Content-Encoding", "gzip");
-					}
-#endif
+				if (etag) {
+					response = request->beginResponse(304);
 				} else {
-					// serve accesspoint.html in AP-mode
-					response = request->beginResponse(200, "text/html", (const uint8_t *) accesspoint_BIN, sizeof(accesspoint_BIN));
+					response = request->beginResponse(200, "text/html", (const uint8_t *) management_html_BIN, sizeof(management_html_BIN));
 					response->addHeader("Content-Encoding", "gzip");
+					response->addHeader("Cache-Control", "no-cache");
+					response->addHeader("ETag", gitRevShort);
+				}
+#else
+				if (gFSystem.exists("/.html/index.htm")) {
+					response = request->beginResponse(gFSystem, "/.html/index.htm", "text/html", false);
+				} else if (etag) {
+					response = request->beginResponse(304);
+				} else {
+					response = request->beginResponse(200, "text/html", (const uint8_t *) management_html_BIN, sizeof(management_html_BIN));
+					response->addHeader("Content-Encoding", "gzip");
+					response->addHeader("Cache-Control", "no-cache");
+					response->addHeader("ETag", gitRevShort);
+				}
+#endif
+			} else {
+				// serve accesspoint.html in AP-mode
+				if (etag) {
+					response = request->beginResponse(304);
+				} else {
+					response = request->beginResponse(200, "text/html", (const uint8_t *) accesspoint_html_BIN, sizeof(accesspoint_html_BIN));
+					response->addHeader("Content-Encoding", "gzip");
+					response->addHeader("Cache-Control", "no-cache");
+					response->addHeader("ETag", gitRevShort);
 				}
 			}
-			// response->addHeader("Cache-Control", "public, max-age=31536000, immutable");
-			// response->addHeader("ETag", gitRevShort);		// use git revision as digest
 			request->send(response);
 		});
 
@@ -444,9 +520,8 @@ void webserverStart(void) {
 
 				if (!index) {
 					// pause some tasks to get more free CPU time for the upload
-					Audio_TaskPause();
-					Led_TaskPause();
-					Rfid_TaskPause();
+					System_PauseTasksDuringUpload(true);
+					System_UpdateActivityTimer();
 					Update.begin();
 					Log_Println(fwStart, LOGLEVEL_NOTICE);
 				}
@@ -454,12 +529,15 @@ void webserverStart(void) {
 				Update.write(data, len);
 				Log_Print(".", LOGLEVEL_NOTICE, false);
 
+				const size_t contentLength = request->contentLength();
+				if (contentLength > 0) {
+					Led_ShowOtaProgress((uint8_t) (((index + len) * 100) / contentLength));
+				}
+
 				if (final) {
 					Update.end(true);
 					// resume the paused tasks
-					Led_TaskResume();
-					Audio_TaskResume();
-					Rfid_TaskResume();
+					System_PauseTasksDuringUpload(false);
 					Log_Println(fwEnd, LOGLEVEL_NOTICE);
 					if (Update.hasError()) {
 						Log_Println(Update.errorString(), LOGLEVEL_ERROR);
@@ -492,24 +570,28 @@ void webserverStart(void) {
 			response->println("Memory:<div class='text'><pre>");
 			response->println("Free heap:           " + String(ESP.getFreeHeap()));
 			response->println("Largest free block:  " + String(ESP.getMaxAllocHeap()));
-	#ifdef BOARD_HAS_PSRAM
+			response->println("DMA free:            " + String(heap_caps_get_free_size(MALLOC_CAP_DMA)));
+			response->println("DMA largest:         " + String(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)));
 			response->println("Free PSRAM heap:     " + String(ESP.getFreePsram()));
 			response->println("Largest PSRAM block: " + String(ESP.getMaxAllocPsram()));
-	#endif
 			response->println("</pre></div><br>");
-			// show tasklist
-			response->println("Tasklist:<div class='text'><pre>");
-			response->println("Taskname\tState\tPrio\tStack\tNum\tCore");
-			char *pbuffer = x_calloc(2048, 1);
-			vTaskList(pbuffer);
-			response->println(pbuffer);
-			response->println("</pre></div><br><br>Runtime statistics:<div class='text'><pre>");
-			response->println("Taskname\tRuntime\tPercentage");
-			// show runtime stats
-			vTaskGetRunTimeStats(pbuffer);
-			response->println(pbuffer);
+
+			uint32_t taskCount = uxTaskGetNumberOfTasks();
+			size_t bufferSize = (taskCount + 10) * 80; // Provide safer margin for vTaskList
+			char *pbuffer = (char *) x_calloc(bufferSize, 1);
+			if (pbuffer) {
+				// show tasklist
+				response->println("Tasklist:<div class='text'><pre>");
+				response->println("Taskname\tState\tPrio\tStack\tNum\tCore");
+				vTaskList(pbuffer);
+				response->println(pbuffer);
+				response->println("</pre></div><br><br>Runtime statistics:<div class='text'><pre>");
+				response->println("Taskname\tRuntime\tPercentage");
+				vTaskGetRunTimeStats(pbuffer);
+				response->println(pbuffer);
+				free(pbuffer);
+			}
 			response->println("</pre></div></body></html>");
-			free(pbuffer);
 			// send the response last
 			request->send(response);
 		});
@@ -523,6 +605,7 @@ void webserverStart(void) {
 			// make a backup first
 			Web_DumpNvsToSd("rfidTags", backupFile);
 			if (gPrefsRfid.clear()) {
+				Rfid_ResetLastTag(); // Every tag means something else now (namely: nothing)
 				request->send(200);
 			} else {
 				request->send(500);
@@ -537,6 +620,12 @@ void webserverStart(void) {
 		wServer.addRewrite(new OneParamRewrite("/rfid/{id}", "/rfid?id={id}"));
 		wServer.on("/rfid", HTTP_DELETE, handleDeleteRFIDRequest);
 
+		// MediaHub registered servers (concept §5.1)
+		wServer.on("/mediahubservers", HTTP_GET, handleGetMediaHubServers);
+		wServer.addHandler(new AsyncCallbackJsonWebHandler("/mediahubservers", handlePostMediaHubServers));
+		wServer.addRewrite(new OneParamRewrite("/mediahubservers/{name}", "/mediahubservers?name={name}"));
+		wServer.on("/mediahubservers", HTTP_DELETE, handleDeleteMediaHubServers);
+
 		// WiFi scan
 		wServer.on("/wifiscan", HTTP_GET, handleWiFiScanRequest);
 
@@ -545,13 +634,14 @@ void webserverStart(void) {
 
 		wServer.on(
 			"/explorer", HTTP_POST, [](AsyncWebServerRequest *request) {
+				// clean up buffers
+				request->onDisconnect([]() { destroyDoubleBuffer(); });
 				// we are finished with the upload
 				if (!request->_tempObject) {
-					request->onDisconnect([]() { destroyDoubleBuffer(); });
 					request->send(200);
 				}
 			},
-			explorerHandleFileUpload);
+			NULL, explorerHandleFileUpload);
 
 		wServer.on("/explorerdownload", HTTP_GET, explorerHandleDownloadRequest);
 
@@ -571,6 +661,8 @@ void webserverStart(void) {
 		wServer.addRewrite(new OneParamRewrite("/savedSSIDs/{ssid}", "/savedSSIDs?ssid={ssid}"));
 		wServer.on("/savedSSIDs", HTTP_DELETE, handleDeleteSavedSSIDs);
 		wServer.on("/activeSSID", HTTP_GET, handleGetActiveSSID);
+		wServer.on("/wifistatus", HTTP_GET, handleGetWifiStatus);
+		wServer.addHandler(new AsyncCallbackJsonWebHandler("/wifitest", handlePostWifiTest));
 
 		wServer.on("/wificonfig", HTTP_GET, handleGetWiFiConfig);
 		wServer.addHandler(new AsyncCallbackJsonWebHandler("/wificonfig", handlePostWiFiConfig));
@@ -578,7 +670,15 @@ void webserverStart(void) {
 		// current cover image
 		wServer.on("/cover", HTTP_GET, handleCoverImageRequest);
 
-		// ESPuino logo
+		// Bluetooth-Scan and connect
+		wServer.on("/bluetoothscan", HTTP_GET, handleBluetoothScanRequest);
+		wServer.on("/bluetoothresults", HTTP_GET, handleBluetoothResultsRequest);
+		wServer.on("/bluetoothstatus", HTTP_GET, handleBluetoothStatusRequest);
+		wServer.addHandler(new AsyncCallbackJsonWebHandler("/bluetoothconnect", handleBluetoothConnectRequest));
+
+		// ESPuino logo: user-provided SD override takes precedence, otherwise fall back to the default
+		// logo embedded in the firmware (previously an external redirect to espuino.de, which failed
+		// without internet access, e.g. in AP-mode).
 		wServer.on("/logo", HTTP_GET, [](AsyncWebServerRequest *request) {
 #ifndef NO_SDCARD
 			Log_Println("logo request", LOGLEVEL_DEBUG);
@@ -591,17 +691,35 @@ void webserverStart(void) {
 				return;
 			};
 #endif
-			request->redirect("https://www.espuino.de/Espuino.webp");
+			AsyncWebServerResponse *response;
+			if (request->hasHeader("If-None-Match") && request->getHeader("If-None-Match")->value().equals(gitRevShort)) {
+				response = request->beginResponse(304);
+			} else {
+				response = request->beginResponse(200, "image/webp", (const uint8_t *) vendor_branding_logo_webp_BIN, sizeof(vendor_branding_logo_webp_BIN));
+				response->addHeader("Content-Encoding", "gzip");
+				response->addHeader("Cache-Control", "no-cache");
+				response->addHeader("ETag", gitRevShort);
+			}
+			request->send(response);
 		});
-		// ESPuino favicon
+		// ESPuino favicon: same SD-override-then-embedded-default pattern as /logo above.
 		wServer.on("/favicon.ico", HTTP_GET, [](AsyncWebServerRequest *request) {
 #ifndef NO_SDCARD
 			if (gFSystem.exists("/.html/favicon.ico")) {
-				request->send(gFSystem, "/.html/favicon.png", "image/x-icon");
+				request->send(gFSystem, "/.html/favicon.ico", "image/x-icon");
 				return;
 			};
 #endif
-			request->redirect("https://espuino.de/espuino/favicon.ico");
+			AsyncWebServerResponse *response;
+			if (request->hasHeader("If-None-Match") && request->getHeader("If-None-Match")->value().equals(gitRevShort)) {
+				response = request->beginResponse(304);
+			} else {
+				response = request->beginResponse(200, "image/x-icon", (const uint8_t *) vendor_branding_favicon_ico_BIN, sizeof(vendor_branding_favicon_ico_BIN));
+				response->addHeader("Content-Encoding", "gzip");
+				response->addHeader("Cache-Control", "no-cache");
+				response->addHeader("ETag", gitRevShort);
+			}
+			request->send(response);
 		});
 		// ESPuino settings
 		wServer.on("/settings", HTTP_GET, handleGetSettings);
@@ -622,10 +740,13 @@ void webserverStart(void) {
 
 		wServer.onNotFound(notFound);
 
-		// allow cors for local debug (https://github.com/me-no-dev/ESPAsyncWebServer/issues/1080)
+#ifdef ENABLE_CORS_FOR_DEBUG
+		// allow cors for local debug only (https://github.com/me-no-dev/ESPAsyncWebServer/issues/1080):
+		// with these headers any web page in the browser can read and drive the whole API
 		DefaultHeaders::Instance().addHeader("Access-Control-Allow-Headers", "Accept, Content-Type, Authorization");
 		DefaultHeaders::Instance().addHeader("Access-Control-Allow-Credentials", "true");
 		DefaultHeaders::Instance().addHeader("Access-Control-Allow-Origin", "*");
+#endif
 		wServer.begin();
 		webserverStarted = true;
 		Log_Println(httpReady, LOGLEVEL_NOTICE);
@@ -637,37 +758,115 @@ void webserverStart(void) {
 unsigned long lastPongTimestamp;
 
 // process JSON to settings
-bool JSONToSettings(JsonObject doc) {
+WebsocketCodeType JSONToSettings(JsonObject doc) {
 	if (!doc) {
 		Log_Println("JSONToSettings: doc unassigned", LOGLEVEL_DEBUG);
-		return false;
+		return WebsocketCodeType::Error;
 	}
 	if (doc["general"].is<JsonObject>()) {
 		// general settings
 		JsonObject generalObj = doc["general"];
+		// A minimum volume that is not strictly below both maximums would leave no usable volume range,
+		// so reject it before writing anything. The HTML input already constrains this, but a direct
+		// REST/websocket POST could bypass that.
+		const uint8_t minVolume = generalObj["minVolume"].as<uint8_t>();
+		const uint8_t maxVolumeSp = generalObj["maxVolumeSp"].as<uint8_t>();
+		const uint8_t maxVolumeHp = generalObj["maxVolumeHp"].as<uint8_t>();
+		if (minVolume >= maxVolumeSp || minVolume >= maxVolumeHp) {
+			Log_Println(webSaveSettingsVolumeMinMaxError, LOGLEVEL_ERROR);
+			return WebsocketCodeType::Error;
+		}
 		bool success = (gPrefsSettings.putUInt("initVolume", generalObj["initVolume"].as<uint8_t>()) != 0);
-		success = success && (gPrefsSettings.putUInt("maxVolumeSp", generalObj["maxVolumeSp"].as<uint8_t>()) != 0);
-		success = success && (gPrefsSettings.putUInt("maxVolumeHp", generalObj["maxVolumeHp"].as<uint8_t>()) != 0);
+		success = success && (gPrefsSettings.putUInt("minVolume", minVolume) != 0);
+		success = success && (gPrefsSettings.putUInt("maxVolumeSp", maxVolumeSp) != 0);
+		success = success && (gPrefsSettings.putUInt("maxVolumeHp", maxVolumeHp) != 0);
 		success = success && (gPrefsSettings.putUInt("mInactiviyT", generalObj["sleepInactivity"].as<uint8_t>()) != 0);
+		if (generalObj["rotSeekStep"].is<uint8_t>()) {
+			success = success && (gPrefsSettings.putUChar("rotSeekStep", generalObj["rotSeekStep"].as<uint8_t>()) != 0);
+		}
+		if (generalObj["jumpOffset"].is<uint8_t>()) {
+			success = success && (gPrefsSettings.putUChar("jumpOffset", generalObj["jumpOffset"].as<uint8_t>()) != 0);
+		}
 		success = success && (gPrefsSettings.putBool("playMono", generalObj["playMono"].as<bool>()) != 0);
 		success = success && (gPrefsSettings.putBool("savePosShutdown", generalObj["savePosShutdown"].as<bool>()) != 0);
 		success = success && (gPrefsSettings.putBool("savePosRfidChge", generalObj["savePosRfidChge"].as<bool>()) != 0);
+		if (generalObj["savePosInterval"].is<uint16_t>()) {
+			// Guard: an older cached GUI page POSTs this block without the field; without this guard
+			// putUShort would persist a 0 and silently disable a checkpoint interval the user had set.
+			success = success && (gPrefsSettings.putUShort("savePosIntv", generalObj["savePosInterval"].as<uint16_t>()) != 0);
+			gPlayProperties.savePosIntervalSecs = generalObj["savePosInterval"].as<uint16_t>(); // apply live, no reboot needed
+		}
 		success = success && (gPrefsSettings.putBool("playLastOnBoot", generalObj["playLastRfidOnReboot"].as<bool>()) != 0);
 		success = success && (gPrefsSettings.putBool("pauseRfidRem", generalObj["pauseIfRfidRemoved"].as<bool>()) != 0);
 		success = success && (gPrefsSettings.putBool("dAccRfidTwice", generalObj["dontAcceptRfidTwice"].as<bool>()) != 0);
+		success = success && (gPrefsSettings.putBool("p2pSameRfid", generalObj["resumeOnSameRfid"].as<bool>()) != 0);
 		success = success && (gPrefsSettings.putBool("pauseOnMinVol", generalObj["pauseOnMinVol"].as<bool>()) != 0);
+		success = success && (gPrefsSettings.putBool("nightVolLimit", generalObj["nightVolLimit"].as<bool>()) != 0);
 		success = success && (gPrefsSettings.putBool("recoverVolBoot", generalObj["recoverVolBoot"].as<bool>()) != 0);
 		success = success && (gPrefsSettings.putUChar("volumeCurve", generalObj["volumeCurve"].as<uint8_t>()) != 0);
+		success = success && (gPrefsRfid.putUChar("rfidReaderType", generalObj["rfidReaderType"].as<uint8_t>()) != 0);
+		success = success && (gPrefsRfid.putBool("pn5180Lpcd", generalObj["pn5180Lpcd"].as<bool>()) != 0);
+		success = success && (gPrefsRfid.putUChar("mfrc522Gain", generalObj["mfrc522Gain"].as<uint8_t>()) != 0);
+		success = success && (gPrefsRfid.putUShort("rfidScanIntv", generalObj["mfrc522ScanInterval"].as<uint16_t>()) != 0);
+		success = success && (gPrefsRfid.putUShort("pn5180Debounce", generalObj["pn5180Debounce"].as<uint16_t>()) != 0);
+
+		// Keep compatibility with older cached management pages: if the field is missing,
+		// preserve the password already stored in NVS instead of overwriting it.
+		String slixPrivacyPassword = generalObj["slixPrivacyPassword"].as<String>();
+		if (slixPrivacyPassword.length() > 0) {
+			SlixPrivacyPassword slixPassword = {};
+			bool validPassword = (slixPrivacyPassword.length() == slixPassword.size() * 2);
+			for (size_t i = 0; validPassword && i < slixPassword.size(); i++) {
+				auto hexNibble = [](char c) -> int8_t {
+					if ((c >= '0') && (c <= '9')) {
+						return c - '0';
+					}
+					if ((c >= 'A') && (c <= 'F')) {
+						return c - 'A' + 10;
+					}
+					if ((c >= 'a') && (c <= 'f')) {
+						return c - 'a' + 10;
+					}
+					return -1;
+				};
+				const int8_t high = hexNibble(slixPrivacyPassword[i * 2]);
+				const int8_t low = hexNibble(slixPrivacyPassword[i * 2 + 1]);
+				if ((high < 0) || (low < 0)) {
+					validPassword = false;
+				} else {
+					slixPassword[i] = static_cast<uint8_t>((high << 4) | low);
+				}
+			}
+			if (validPassword) {
+				const bool passwordStored = success && (gPrefsRfid.putBytes(SLIX_PRIVACY_PASSWORD_NVS_KEY, slixPassword.data(), slixPassword.size()) == slixPassword.size());
+				success = passwordStored;
+				if (passwordStored) {
+					RfidPn5180_SetSlixPrivacyPassword(slixPassword);
+				}
+			} else {
+				success = false;
+				Log_Println("Invalid ICODE-SLIX2 privacy password in web settings", LOGLEVEL_ERROR);
+			}
+		}
 		if (!success) {
 			Log_Printf(LOGLEVEL_ERROR, webSaveSettingsError, "general");
-			return false;
+			return WebsocketCodeType::Error;
 		}
+
+		// Apply the new maximum-volume limits immediately; no reboot is required.
+		AudioPlayer_ApplyMaxVolumes(maxVolumeSp, maxVolumeHp);
+		// Takes effect the next time night mode is switched on; an already running night mode keeps the
+		// ceiling it was armed with (or none), so the setting never changes the limit under way.
+		AudioPlayer_SetNightVolumeLimitEnabled(generalObj["nightVolLimit"].as<bool>());
+		AudioPlayer_SetVolumeCurve(generalObj["volumeCurve"].as<uint8_t>());
+
 		gPlayProperties.newPlayMono = generalObj["playMono"].as<bool>();
 		gPlayProperties.SavePlayPosRfidChange = generalObj["savePosRfidChge"].as<bool>();
 		gPlayProperties.pauseOnMinVolume = generalObj["pauseOnMinVol"].as<bool>();
 		gPlayProperties.pauseIfRfidRemoved = generalObj["pauseIfRfidRemoved"].as<bool>();
+		gPlayProperties.resumeOnSameRfid = generalObj["resumeOnSameRfid"].as<bool>();
 		if (gPlayProperties.pauseIfRfidRemoved) {
-			// ignore feature silently if PAUSE_WHEN_RFID_REMOVED is active
+			// ignore feature silently if pauseIfRfidRemoved is active
 			Log_Println("pauseIfRfidRemoved is enabled -> deactivate dontAcceptRfidTwice", LOGLEVEL_NOTICE);
 			gPlayProperties.dontAcceptRfidTwice = false;
 		} else {
@@ -682,7 +881,7 @@ bool JSONToSettings(JsonObject doc) {
 		if (
 			gPrefsSettings.putChar("gainLowPass", _gainLowPass) == 0 || gPrefsSettings.putChar("gainBandPass", _gainBandPass) == 0 || gPrefsSettings.putChar("gainHighPass", _gainHighPass) == 0) {
 			Log_Printf(LOGLEVEL_ERROR, webSaveSettingsError, "equalizer");
-			return false;
+			return WebsocketCodeType::Error;
 		} else {
 			AudioPlayer_SetEqualizer(_gainLowPass, _gainBandPass, _gainHighPass);
 		}
@@ -692,31 +891,41 @@ bool JSONToSettings(JsonObject doc) {
 		String hostName = doc["wifi"]["hostname"];
 		if (!Wlan_ValidateHostname(hostName)) {
 			Log_Println("Invalid hostname", LOGLEVEL_ERROR);
-			return false;
+			return WebsocketCodeType::Error;
 		}
 		if (((!Wlan_SetHostname(hostName)) || gPrefsSettings.putBool("ScanWiFiOnStart", doc["wifi"]["scanOnStart"].as<bool>()) == 0)) {
 			Log_Printf(LOGLEVEL_ERROR, webSaveSettingsError, "wifi");
-			return false;
+			return WebsocketCodeType::Error;
 		}
 	}
 	if (doc["led"].is<JsonObject>()) {
 		// Neopixel settings
 		JsonObject ledObj = doc["led"];
+		if (ledObj["dimStates"].as<uint8_t>() == 0) {
+			// used as a divisor throughout Led.cpp's animations - a stored 0 would only surface as a
+			// crash on the next boot (Led_Init() self-heals it, but only then), so reject it here instead.
+			Log_Println("Invalid dimStates (must not be 0)", LOGLEVEL_ERROR);
+			return WebsocketCodeType::Error;
+		}
 		bool success = (gPrefsSettings.putUChar("iLedBrightness", ledObj["initBrightness"].as<uint8_t>()) != 0);
 		success = success && (gPrefsSettings.putUChar("nLedBrightness", ledObj["nightBrightness"].as<uint8_t>()) != 0);
+		success = success && (gPrefsSettings.putUChar("aLedBrightness", ledObj["atmoBrightness"].as<uint8_t>()) != 0);
 		success = success && (gPrefsSettings.putUChar("numIndicator", ledObj["numIndicator"].as<uint8_t>()) != 0);
 		success = success && (gPrefsSettings.putUChar("numControl", ledObj["numControl"].as<uint8_t>()) != 0);
 		success = success && (gPrefsSettings.putUChar("numIdleDots", ledObj["numIdleDots"].as<uint8_t>()) != 0);
 		success = success && (gPrefsSettings.putBool("offsetPause", ledObj["offsetPause"].as<bool>()) != 0);
+		success = success && (gPrefsSettings.putBool("ledRfidFlash", ledObj["rfidFlash"].as<bool>()) != 0);
 		success = success && (gPrefsSettings.putShort("hueStart", ledObj["hueStart"].as<int16_t>()) != 0);
 		success = success && (gPrefsSettings.putShort("hueEnd", ledObj["hueEnd"].as<int16_t>()) != 0);
+		success = success && (gPrefsSettings.putShort("hueAtmo", ledObj["hueAtmo"].as<int16_t>()) != 0);
+		success = success && (gPrefsSettings.putShort("satAtmo", ledObj["satAtmo"].as<int16_t>()) != 0);
 		success = success && (gPrefsSettings.putUChar("dimStates", ledObj["dimStates"].as<uint8_t>()) != 0);
 		success = success && (gPrefsSettings.putBool("ledReverseRot", ledObj["reverseRot"].as<bool>()) != 0);
 		success = success && (gPrefsSettings.putUChar("ledOffset", ledObj["offsetStart"].as<uint8_t>()) != 0);
 
 		if (!success) {
 			Log_Printf(LOGLEVEL_ERROR, webSaveSettingsError, "led");
-			return false;
+			return WebsocketCodeType::Error;
 		}
 		// write led control color array to NVS.
 		JsonArray colorArr = ledObj["controlColors"].as<JsonArray>();
@@ -749,6 +958,19 @@ bool JSONToSettings(JsonObject doc) {
 		success = success && (gPrefsSettings.putUChar("btnLong3", buttonsObj["long3"].as<uint8_t>()) != 0);
 		success = success && (gPrefsSettings.putUChar("btnLong4", buttonsObj["long4"].as<uint8_t>()) != 0);
 		success = success && (gPrefsSettings.putUChar("btnLong5", buttonsObj["long5"].as<uint8_t>()) != 0);
+		for (uint8_t i = 0; i < 6; i++) { // "hold button + turn encoder" gestures
+			char keyCw[12], keyCcw[13], jsonCw[10], jsonCcw[11];
+			snprintf(keyCw, sizeof(keyCw), "btnRotCw%u", i);
+			snprintf(keyCcw, sizeof(keyCcw), "btnRotCcw%u", i);
+			snprintf(jsonCw, sizeof(jsonCw), "rotCw%u", i);
+			snprintf(jsonCcw, sizeof(jsonCcw), "rotCcw%u", i);
+			if (buttonsObj[jsonCw].is<uint8_t>()) {
+				success = success && (gPrefsSettings.putUChar(keyCw, buttonsObj[jsonCw].as<uint8_t>()) != 0);
+			}
+			if (buttonsObj[jsonCcw].is<uint8_t>()) {
+				success = success && (gPrefsSettings.putUChar(keyCcw, buttonsObj[jsonCcw].as<uint8_t>()) != 0);
+			}
+		}
 		success = success && (gPrefsSettings.putUChar("btnMulti01", buttonsObj["multi01"].as<uint8_t>()) != 0);
 		success = success && (gPrefsSettings.putUChar("btnMulti02", buttonsObj["multi02"].as<uint8_t>()) != 0);
 		success = success && (gPrefsSettings.putUChar("btnMulti03", buttonsObj["multi03"].as<uint8_t>()) != 0);
@@ -767,46 +989,84 @@ bool JSONToSettings(JsonObject doc) {
 
 		if (!success) {
 			Log_Printf(LOGLEVEL_ERROR, webSaveSettingsError, "buttons");
-			return false;
+			return WebsocketCodeType::Error;
 		}
 	}
 	if (doc["rotary"].is<JsonObject>()) {
 		// Rotary encoder
 		if (gPrefsSettings.putBool("rotaryReverse", doc["rotary"]["reverse"].as<bool>()) == 0) {
 			Log_Printf(LOGLEVEL_ERROR, webSaveSettingsError, "rotary");
-			return false;
+			return WebsocketCodeType::Error;
+		}
+		// CMD_SEEK_PREVIEW tuning: guarded (not hard-erroring like "reverse" above) so an older cached
+		// web-UI page that doesn't send these yet can't blank an already-saved value.
+		if (doc["rotary"]["seekPrevDelay"].is<uint16_t>()) {
+			gPrefsSettings.putUShort("seekPrevDelay", doc["rotary"]["seekPrevDelay"].as<uint16_t>());
+		}
+		if (doc["rotary"]["seekPrevSweep"].is<uint8_t>()) {
+			uint8_t seekPrevSweep = doc["rotary"]["seekPrevSweep"].as<uint8_t>();
+			if (seekPrevSweep < 1) {
+				seekPrevSweep = 1; // must be >= 1 to avoid divide-by-zero in seek-preview
+			}
+			gPrefsSettings.putUChar("seekPrevSweep", seekPrevSweep);
 		}
 		RotaryEncoder_Init();
 	}
 	if (doc["battery"].is<JsonObject>()) {
 		// Battery settings
-		if (gPrefsSettings.putFloat("wLowVoltage", doc["battery"]["warnLowVoltage"].as<float>()) == 0 || gPrefsSettings.putFloat("vIndicatorLow", doc["battery"]["indicatorLow"].as<float>()) == 0 || gPrefsSettings.putFloat("vIndicatorHigh", doc["battery"]["indicatorHi"].as<float>()) == 0 || gPrefsSettings.putFloat("wCritVoltage", doc["battery"]["criticalVoltage"].as<float>()) == 0 || gPrefsSettings.putUInt("vCheckIntv", doc["battery"]["voltageCheckInterval"].as<uint8_t>()) == 0) {
+		if (gPrefsSettings.putFloat("wLowVoltage", doc["battery"]["warnLowVoltage"].as<float>()) == 0 || gPrefsSettings.putFloat("vIndicatorLow", doc["battery"]["indicatorLow"].as<float>()) == 0 || gPrefsSettings.putFloat("vIndicatorHigh", doc["battery"]["indicatorHi"].as<float>()) == 0 || gPrefsSettings.putFloat("wCritVoltage", doc["battery"]["criticalVoltage"].as<float>()) == 0 || gPrefsSettings.putFloat("offsetVoltage", doc["battery"]["offsetVoltage"].as<float>()) == 0 || gPrefsSettings.putBool("shutdownBatCrit", doc["battery"]["shutdownOnCritical"].as<bool>()) == 0 || gPrefsSettings.putUInt("vCheckIntv", doc["battery"]["voltageCheckInterval"].as<uint8_t>()) == 0) {
 			Log_Printf(LOGLEVEL_ERROR, webSaveSettingsError, "battery");
-			return false;
+			return WebsocketCodeType::Error;
 		}
+		// Kept out of the "== 0 means failure" chain above: putString() returns strlen(), so clearing the
+		// path to "" would be misread as an error even though the write succeeded.
+		gPrefsSettings.putBool("batWarnSound", doc["battery"]["warnSound"].as<bool>());
+		gPrefsSettings.putBool("batWarnOnce", doc["battery"]["warnSoundOnce"].as<bool>());
+		const char *warnSoundFile = doc["battery"]["warnSoundFile"].as<const char *>();
+		gPrefsSettings.putString("batWarnFile", warnSoundFile ? warnSoundFile : "");
 		Battery_Init();
 	}
 	if (doc["playlist"].is<JsonObject>()) {
 		// playlist settings
 		if (!AudioPlayer_SetPlaylistSortMode(doc["playlist"]["sortMode"].as<uint8_t>())) {
 			Log_Printf(LOGLEVEL_ERROR, webSaveSettingsError, "playlist");
-			return false;
+			return WebsocketCodeType::Error;
 		}
 		if (!SdCard_SetMaxRecursionDepth(doc["playlist"]["recDepth"].as<uint8_t>())) {
 			Log_Printf(LOGLEVEL_ERROR, webSaveSettingsError, "playlist");
-			return false;
+			return WebsocketCodeType::Error;
 		}
+	}
+	if (doc["mediahub"].is<JsonObject>()) {
+		MediaHub_SetAskUnknownEnabled(doc["mediahub"]["askUnknown"].as<bool>());
+		MediaHub_SetShowDirEnabled(doc["mediahub"]["showDir"].as<bool>());
 	}
 	if (doc["ftp"].is<JsonObject>()) {
 		const char *_ftpUser = doc["ftp"]["username"];
 		const char *_ftpPwd = doc["ftp"]["password"];
+		// The password is write-only (settingsToJSON() only says whether one is stored),
+		// so a request without it keeps the stored one.
+		const bool ftpPwdGiven = doc["ftp"]["password"].is<const char *>();
+
+		// The web interface already limits both to the lengths published below, so this only
+		// catches requests made directly against /settings.
+		if (String(_ftpUser).length() >= ftpUserLength) {
+			Log_Printf(LOGLEVEL_ERROR, webSaveSettingsError, "ftp.username too long");
+			return WebsocketCodeType::Error;
+		}
+		if (ftpPwdGiven && String(_ftpPwd).length() >= ftpPasswordLength) {
+			Log_Printf(LOGLEVEL_ERROR, webSaveSettingsError, "ftp.password too long");
+			return WebsocketCodeType::Error;
+		}
 
 		gPrefsSettings.putString("ftpuser", (String) _ftpUser);
-		gPrefsSettings.putString("ftppassword", (String) _ftpPwd);
+		if (ftpPwdGiven) {
+			gPrefsSettings.putString("ftppassword", (String) _ftpPwd);
+		}
 		// Check if settings were written successfully
-		if (!(String(_ftpUser).equals(gPrefsSettings.getString("ftpuser", "-1")) || String(_ftpPwd).equals(gPrefsSettings.getString("ftppassword", "-1")))) {
+		if (!String(_ftpUser).equals(gPrefsSettings.getString("ftpuser", "-1")) || (ftpPwdGiven && !String(_ftpPwd).equals(gPrefsSettings.getString("ftppassword", "-1")))) {
 			Log_Printf(LOGLEVEL_ERROR, webSaveSettingsError, "ftp");
-			return false;
+			return WebsocketCodeType::Error;
 		}
 	} else if (doc["ftpStatus"].is<JsonObject>()) {
 		uint8_t _ftpStart = doc["ftpStatus"]["start"].as<uint8_t>();
@@ -839,22 +1099,46 @@ bool JSONToSettings(JsonObject doc) {
 		}
 		if (mqttBaseTopicStr.length() >= mqttBaseTopicLength) {
 			Log_Printf(LOGLEVEL_ERROR, webSaveSettingsError, "mqtt.baseTopic too long");
-			return false;
+			return WebsocketCodeType::Error;
 		}
 
 		// validate device id (must not be empty and must not contain '/')
 		mqttDeviceIdStr.trim();
 		if (mqttDeviceIdStr.length() == 0) {
 			Log_Printf(LOGLEVEL_ERROR, webSaveSettingsError, "mqtt.deviceId empty");
-			return false;
+			return WebsocketCodeType::Error;
 		}
 		if (mqttDeviceIdStr.indexOf('/') >= 0) {
 			Log_Printf(LOGLEVEL_ERROR, webSaveSettingsError, "mqtt.deviceId contains invalid char '/'");
-			return false;
+			return WebsocketCodeType::Error;
 		}
 		if (mqttDeviceIdStr.length() >= mqttDeviceIdLength) {
 			Log_Printf(LOGLEVEL_ERROR, webSaveSettingsError, "mqtt.deviceId too long");
-			return false;
+			return WebsocketCodeType::Error;
+		}
+
+		// validate the remaining free-text fields. The web interface already limits them to the
+		// lengths published above, so this only catches requests made directly against /settings.
+		if (String(_mqttServer).length() >= mqttServerLength) {
+			Log_Printf(LOGLEVEL_ERROR, webSaveSettingsError, "mqtt.server too long");
+			return WebsocketCodeType::Error;
+		}
+		if (String(_mqttUser).length() >= mqttUserLength) {
+			Log_Printf(LOGLEVEL_ERROR, webSaveSettingsError, "mqtt.username too long");
+			return WebsocketCodeType::Error;
+		}
+		// The password is write-only (settingsToJSON() only says whether one is stored), so a request
+		// without it keeps the stored one -- but only for the broker it was entered for. Keeping it while
+		// server or username change would let anyone on the network point the box at a broker of their
+		// own and read the password at the next connect, so a new target needs the password again.
+		const bool mqttPwdGiven = doc["mqtt"]["password"].is<const char *>();
+		if (mqttPwdGiven && String(_mqttPwd).length() >= mqttPasswordLength) {
+			Log_Printf(LOGLEVEL_ERROR, webSaveSettingsError, "mqtt.password too long");
+			return WebsocketCodeType::Error;
+		}
+		if (!mqttPwdGiven && gPrefsSettings.getString("mqttPassword", "").length() > 0 && (!String(_mqttServer).equals(gPrefsSettings.getString("mqttServer", "-1")) || !String(_mqttUser).equals(gPrefsSettings.getString("mqttUser", "-1")))) {
+			Log_Printf(LOGLEVEL_ERROR, webSaveSettingsError, "mqtt.password required for a new server or username");
+			return WebsocketCodeType::Error;
 		}
 
 		// store sanitized values
@@ -864,13 +1148,15 @@ bool JSONToSettings(JsonObject doc) {
 		gPrefsSettings.putString("mqttBaseTopic", mqttBaseTopicStr);
 		gPrefsSettings.putString("mqttServer", (String) _mqttServer);
 		gPrefsSettings.putString("mqttUser", (String) _mqttUser);
-		gPrefsSettings.putString("mqttPassword", (String) _mqttPwd);
+		if (mqttPwdGiven) {
+			gPrefsSettings.putString("mqttPassword", (String) _mqttPwd);
+		}
 		gPrefsSettings.putUInt("mqttPort", _mqttPort);
 
 		// verify writes (include deviceId and baseTopic)
 		if ((gPrefsSettings.getUChar("enableMQTT", 99) != _mqttEnable) || (!String(_mqttServer).equals(gPrefsSettings.getString("mqttServer", "-1"))) || (!mqttBaseTopicStr.equals(gPrefsSettings.getString("mqttBaseTopic", "-1"))) || (!mqttDeviceIdStr.equals(gPrefsSettings.getString("mqttDeviceId", "-1")))) {
 			Log_Printf(LOGLEVEL_ERROR, webSaveSettingsError, "mqtt");
-			return false;
+			return WebsocketCodeType::Error;
 		}
 	}
 	if (doc["bluetooth"].is<JsonObject>()) {
@@ -882,7 +1168,7 @@ bool JSONToSettings(JsonObject doc) {
 		// Check if settings were written successfully
 		if (gPrefsSettings.getString("btDeviceName", "") != _btDeviceName || gPrefsSettings.getString("btPinCode", "") != btPinCode) {
 			Log_Printf(LOGLEVEL_ERROR, webSaveSettingsError, "bluetooth");
-			return false;
+			return WebsocketCodeType::Error;
 		}
 	} else if (doc["rfidMod"].is<JsonObject>()) {
 		const char *_rfidIdModId = doc["rfidMod"]["rfidIdMod"];
@@ -890,15 +1176,11 @@ bool JSONToSettings(JsonObject doc) {
 		if (_modId <= 0) {
 			gPrefsRfid.remove(_rfidIdModId);
 		} else {
-			char rfidString[12];
-			snprintf(rfidString, sizeof(rfidString) / sizeof(rfidString[0]), "%s0%s0%s%u%s0", stringDelimiter, stringDelimiter, stringDelimiter, _modId, stringDelimiter);
-			gPrefsRfid.putString(_rfidIdModId, rfidString);
-
-			String s = gPrefsRfid.getString(_rfidIdModId, "-1");
-			if (s.compareTo(rfidString)) {
-				return false;
+			if (!Rfid_SaveAssignment(_rfidIdModId, "0", _modId)) {
+				return WebsocketCodeType::Error;
 			}
 		}
+		Rfid_ResetLastTag(); // The tag means something else now: make sure re-applying it is not deduped away
 		Web_DumpNvsToSd("rfidTags", backupFile); // Store backup-file every time when a new rfid-tag is programmed
 	} else if (doc["rfidAssign"].is<JsonObject>()) {
 		const char *_rfidIdAssinId = doc["rfidAssign"]["rfidIdMusic"];
@@ -906,32 +1188,38 @@ bool JSONToSettings(JsonObject doc) {
 		uint8_t _playMode = doc["rfidAssign"]["playMode"];
 		if (_playMode <= 0) {
 			Log_Println("rfidAssign: Invalid playmode", LOGLEVEL_ERROR);
-			return false;
+			return WebsocketCodeType::Error;
 		}
-		char rfidString[275];
-		snprintf(rfidString, sizeof(rfidString) / sizeof(rfidString[0]), "%s%s%s0%s%u%s0", stringDelimiter, _fileOrUrlAscii, stringDelimiter, stringDelimiter, _playMode, stringDelimiter);
-		gPrefsRfid.putString(_rfidIdAssinId, rfidString);
-		if (gPlayProperties.dontAcceptRfidTwice) {
-			Rfid_ResetOldRfid(); // Set old rfid-id to crap in order to allow to re-apply a new assigned rfid-tag exactly once
-		}
-
-		String s = gPrefsRfid.getString(_rfidIdAssinId, "-1");
-		if (s.compareTo(rfidString)) {
-			return false;
+		const bool assignmentSaved = Rfid_SaveAssignment(_rfidIdAssinId, _fileOrUrlAscii, _playMode);
+		Rfid_ResetLastTag(); // The tag means something else now: make sure re-applying it is not deduped away
+		if (!assignmentSaved) {
+			return WebsocketCodeType::Error;
 		}
 		Web_DumpNvsToSd("rfidTags", backupFile); // Store backup-file every time when a new rfid-tag is programmed
+		Web_SendWebsocketData(0, WebsocketCodeType::Ok);
 	} else if (doc["ping"].is<JsonObject>()) {
 		if ((millis() - lastPongTimestamp) > 1000u) {
 			// send pong (keep-alive heartbeat), check for excessive calls
 			lastPongTimestamp = millis();
 			Web_SendWebsocketData(0, WebsocketCodeType::Pong);
 		}
-		return false;
+		return WebsocketCodeType::Silent;
 	} else if (doc["controls"].is<JsonObject>()) {
+		// Prevent website control over volume and player actions in Bluetooth-Speaker mode
+		// we could still allow sone special commands, but it's cleaner this way
+		if (!System_IsWebControlAllowed()) {
+			Log_Println(notAllowedInCurrentMode, LOGLEVEL_NOTICE);
+			return WebsocketCodeType::NotAllowedInCurrentMode;
+		}
 		const JsonObject controlsObj = doc["controls"].as<JsonObject>();
 		if (controlsObj["set_volume"].is<uint8_t>()) {
 			uint8_t new_vol = controlsObj["set_volume"].as<uint8_t>();
-			AudioPlayer_SetVolume(new_vol, true);
+			AudioPlayer_SetVolume(new_vol); // already broadcasts its own Volume update
+			if (!controlsObj["action"].is<uint8_t>()) {
+				// pure volume-slider drag (no button action alongside it) - don't also send
+				// back an Ok ack, or dragging the slider spams a "success" toast per tick
+				return WebsocketCodeType::Silent;
+			}
 		}
 		if (controlsObj["action"].is<uint8_t>()) {
 			uint8_t cmd = controlsObj["action"].as<uint8_t>();
@@ -939,24 +1227,35 @@ bool JSONToSettings(JsonObject doc) {
 		}
 	} else if (doc["trackinfo"].is<JsonObject>()) {
 		Web_SendWebsocketData(0, WebsocketCodeType::TrackInfo);
+		return WebsocketCodeType::Silent;
 	} else if (doc["coverimg"].is<JsonObject>()) {
 		Web_SendWebsocketData(0, WebsocketCodeType::CoverImg);
+		return WebsocketCodeType::Silent;
 	} else if (doc["volume"].is<JsonObject>()) {
 		Web_SendWebsocketData(0, WebsocketCodeType::Volume);
+		return WebsocketCodeType::Silent;
 	} else if (doc["settings"].is<JsonObject>()) {
 		Web_SendWebsocketData(0, WebsocketCodeType::Settings);
+		return WebsocketCodeType::Silent;
 	} else if (doc["ssids"].is<JsonObject>()) {
 		Web_SendWebsocketData(0, WebsocketCodeType::Ssid);
+		return WebsocketCodeType::Silent;
 	} else if (doc["trackProgress"].is<JsonObject>()) {
+		// Prevent seeking in Bluetooth mode
+		if (!System_IsWebControlAllowed()) {
+			Log_Println(notAllowedInCurrentMode, LOGLEVEL_NOTICE);
+			return WebsocketCodeType::NotAllowedInCurrentMode;
+		}
 		const JsonObject trackObj = doc["trackProgress"].as<JsonObject>();
 		if (trackObj["posPercent"].is<uint8_t>()) {
 			gPlayProperties.seekmode = SEEK_POS_PERCENT;
 			gPlayProperties.currentRelPos = trackObj["posPercent"].as<uint8_t>();
 		}
 		Web_SendWebsocketData(0, WebsocketCodeType::TrackProgress);
+		return WebsocketCodeType::Silent;
 	}
 
-	return true;
+	return WebsocketCodeType::Ok;
 }
 
 // process settings to JSON object
@@ -970,19 +1269,45 @@ static void settingsToJSON(JsonObject obj, const String section) {
 	if ((section == "") || (section == "general")) {
 		// general settings
 		JsonObject generalObj = obj["general"].to<JsonObject>();
-		generalObj["initVolume"].set(gPrefsSettings.getUInt("initVolume", 0));
-		generalObj["maxVolumeSp"].set(gPrefsSettings.getUInt("maxVolumeSp", 0));
-		generalObj["maxVolumeHp"].set(gPrefsSettings.getUInt("maxVolumeHp", 0));
-		generalObj["sleepInactivity"].set(gPrefsSettings.getUInt("mInactiviyT", 0));
+		generalObj["initVolume"].set(gPrefsSettings.getUInt("initVolume", 3));
+		generalObj["minVolume"].set(gPrefsSettings.getUInt("minVolume", AUDIOPLAYER_VOLUME_MIN));
+		generalObj["maxVolumeSp"].set(gPrefsSettings.getUInt("maxVolumeSp", 21));
+		generalObj["maxVolumeHp"].set(gPrefsSettings.getUInt("maxVolumeHp", 21));
+		generalObj["sleepInactivity"].set(gPrefsSettings.getUInt("mInactiviyT", 10));
+		generalObj["rotSeekStep"].set(gPrefsSettings.getUChar("rotSeekStep", SEEK_STEP_ROTARY_DEFAULT)); // seconds per detent when seeking via a rotary gesture
+		generalObj["jumpOffset"].set(gPrefsSettings.getUChar("jumpOffset", SEEK_STEP_BUTTON_DEFAULT)); // seconds to jump per button press when seeking
 		generalObj["playMono"].set(gPrefsSettings.getBool("playMono", false));
 		generalObj["savePosShutdown"].set(gPrefsSettings.getBool("savePosShutdown", false)); // SAVE_PLAYPOS_BEFORE_SHUTDOWN
 		generalObj["savePosRfidChge"].set(gPrefsSettings.getBool("savePosRfidChge", false)); // SAVE_PLAYPOS_WHEN_RFID_CHANGE
+		generalObj["savePosInterval"].set(gPrefsSettings.getUShort("savePosIntv", 0)); // SAVE_PLAYPOS_INTERVAL (periodic checkpoint seconds, 0 = off)
 		generalObj["playLastRfidOnReboot"].set(gPrefsSettings.getBool("playLastOnBoot", false)); // PLAY_LAST_RFID_AFTER_REBOOT
 		generalObj["pauseIfRfidRemoved"].set(gPrefsSettings.getBool("pauseRfidRem", false)); // PAUSE_WHEN_RFID_REMOVED
 		generalObj["dontAcceptRfidTwice"].set(gPrefsSettings.getBool("dAccRfidTwice", false)); // DONT_ACCEPT_SAME_RFID_TWICE
+		generalObj["resumeOnSameRfid"].set(gPrefsSettings.getBool("p2pSameRfid", false)); // RESUME_ON_SAME_RFID
+		generalObj["rfidReaderType"].set(gPrefsRfid.getUChar("rfidReaderType", 0)); // RFID_READER_TYPE_RUNTIME
+		generalObj["pn5180Lpcd"].set(gPrefsRfid.getBool("pn5180Lpcd", false)); // PN5180 LPCD
+		generalObj["mfrc522Gain"].set(gPrefsRfid.getUChar("mfrc522Gain", 7)); // MFRC522_GAIN
+		generalObj["mfrc522ScanInterval"].set(gPrefsRfid.getUShort("rfidScanIntv", 100)); // RFID_SCAN_INTERVAL
+		generalObj["pn5180Debounce"].set(gPrefsRfid.getUShort("pn5180Debounce", 500)); // PN5180 debounce (ms)
+
+		const String slixPasswordHex = slixPrivacyPasswordToHex(slixPrivacyPasswordFromPrefs());
+		generalObj["slixPrivacyPassword"].set(slixPasswordHex);
 		generalObj["pauseOnMinVol"].set(gPrefsSettings.getBool("pauseOnMinVol", false)); // PAUSE_ON_MIN_VOLUME
+		generalObj["nightVolLimit"].set(gPrefsSettings.getBool("nightVolLimit", false)); // NIGHT_MODE_VOLUME_LIMIT
 		generalObj["recoverVolBoot"].set(gPrefsSettings.getBool("recoverVolBoot", false)); // USE_LAST_VOLUME_AFTER_REBOOT
 		generalObj["volumeCurve"].set(gPrefsSettings.getUChar("volumeCurve", 0)); // VOLUMECURVE
+	}
+	if (section == "rfidstatus") {
+		JsonObject rfidStatusObj = obj["rfidStatus"].to<JsonObject>();
+		uint8_t firmwareMajor = 0;
+		uint8_t firmwareMinor = 0;
+		if (RfidPn5180_GetFirmwareVersion(firmwareMajor, firmwareMinor)) {
+			char firmwareVersion[8];
+			snprintf(firmwareVersion, sizeof(firmwareVersion), "%u.%u", firmwareMajor, firmwareMinor);
+			rfidStatusObj["pn5180Firmware"].set(firmwareVersion);
+		} else {
+			rfidStatusObj["pn5180Firmware"].set("");
+		}
 	}
 	if ((section == "") || (section == "equalizer")) {
 		// equalizer settings
@@ -995,7 +1320,12 @@ static void settingsToJSON(JsonObject obj, const String section) {
 		// WiFi settings
 		JsonObject wifiObj = obj["wifi"].to<JsonObject>();
 		wifiObj["hostname"] = Wlan_GetHostname();
+		// a true maximum, so published as-is (the MQTT and FTP lengths above are published n-1)
+		wifiObj["maxHostnameLength"].set(hostnameMaxLength);
 		wifiObj["scanOnStart"].set(gPrefsSettings.getBool("ScanWiFiOnStart", false));
+		wifiObj["apSSID"] = Wlan_GetApSSID();
+		wifiObj["apPasswordSet"].set(Wlan_GetApPassword().length() > 0); // write-only, see handlePostWiFiConfig()
+		wifiObj["apTimeout"] = Wlan_GetApTimeoutMinutes();
 	}
 	if (section == "ssids") {
 		// saved SSID's
@@ -1016,12 +1346,13 @@ static void settingsToJSON(JsonObject obj, const String section) {
 		JsonObject ledObj = obj["led"].to<JsonObject>();
 		ledObj["initBrightness"].set(gPrefsSettings.getUChar("iLedBrightness", 0));
 		ledObj["nightBrightness"].set(gPrefsSettings.getUChar("nLedBrightness", 0));
-		ledObj["numIndicator"].set(gPrefsSettings.getUChar("numIndicator", NUM_INDICATOR_LEDS));
-		uint8_t numControlLeds = gPrefsSettings.getUChar("numControl", NUM_CONTROL_LEDS);
+		ledObj["atmoBrightness"].set(gPrefsSettings.getUChar("aLedBrightness", 0));
+		ledObj["numIndicator"].set(gPrefsSettings.getUChar("numIndicator", 24)); // NUM_INDICATOR_LEDS
+		uint8_t numControlLeds = gPrefsSettings.getUChar("numControl", 0); // NUM_CONTROL_LEDS
 		ledObj["numControl"].set(numControlLeds);
 		if (numControlLeds > 0) {
 			// get control led colors from NVS
-			std::vector<CRGB::HTMLColorCode> controlLedColors = CONTROL_LEDS_COLORS;
+			std::vector<CRGB::HTMLColorCode> controlLedColors = {}; // CONTROL_LEDS_COLORS
 			size_t keySize = gPrefsSettings.getBytesLength("controlColors");
 			if (keySize == (numControlLeds * sizeof(CRGB::HTMLColorCode))) {
 				controlLedColors.resize(numControlLeds);
@@ -1034,11 +1365,14 @@ static void settingsToJSON(JsonObject obj, const String section) {
 				}
 			}
 		}
-		ledObj["numIdleDots"].set(gPrefsSettings.getUChar("numIdleDots", NUM_LEDS_IDLE_DOTS));
-		ledObj["offsetPause"].set(gPrefsSettings.getBool("offsetPause", OFFSET_PAUSE_LEDS));
-		ledObj["hueStart"].set(gPrefsSettings.getShort("hueStart", PROGRESS_HUE_START));
-		ledObj["hueEnd"].set(gPrefsSettings.getShort("hueEnd", PROGRESS_HUE_END));
-		ledObj["dimStates"].set(gPrefsSettings.getUChar("dimStates", DIMMABLE_STATES));
+		ledObj["numIdleDots"].set(gPrefsSettings.getUChar("numIdleDots", 4)); // NUM_LEDS_IDLE_DOTS
+		ledObj["offsetPause"].set(gPrefsSettings.getBool("offsetPause", false)); // OFFSET_PAUSE_LEDS
+		ledObj["rfidFlash"].set(gPrefsSettings.getBool("ledRfidFlash", false)); // LED_FLASH_ON_RFID
+		ledObj["hueStart"].set(gPrefsSettings.getShort("hueStart", 85)); // PROGRESS_HUE_START
+		ledObj["hueEnd"].set(gPrefsSettings.getShort("hueEnd", -1)); // PROGRESS_HUE_END
+		ledObj["hueAtmo"].set(gPrefsSettings.getShort("hueAtmo", 10)); // ATMO_HUE
+		ledObj["satAtmo"].set(gPrefsSettings.getShort("satAtmo", 180)); // ATMO_SATURATION
+		ledObj["dimStates"].set(gPrefsSettings.getUChar("dimStates", 50)); // DIMMABLE_STATES
 		ledObj["reverseRot"].set(gPrefsSettings.getBool("ledReverseRot", false));
 		ledObj["offsetStart"].set(gPrefsSettings.getUChar("ledOffset", 0));
 	}
@@ -1046,6 +1380,15 @@ static void settingsToJSON(JsonObject obj, const String section) {
 	if ((section == "") || (section == "buttons")) {
 		// button settings
 		JsonObject buttonsObj = obj["buttons"].to<JsonObject>();
+		for (uint8_t i = 0; i < 6; i++) { // "hold button + turn encoder" gestures
+			char keyCw[12], keyCcw[13], jsonCw[10], jsonCcw[11];
+			snprintf(keyCw, sizeof(keyCw), "btnRotCw%u", i);
+			snprintf(keyCcw, sizeof(keyCcw), "btnRotCcw%u", i);
+			snprintf(jsonCw, sizeof(jsonCw), "rotCw%u", i);
+			snprintf(jsonCcw, sizeof(jsonCcw), "rotCcw%u", i);
+			buttonsObj[jsonCw].set(Button_GetRotaryAction(i, true));
+			buttonsObj[jsonCcw].set(Button_GetRotaryAction(i, false));
+		}
 		buttonsObj["short0"].set(gPrefsSettings.getUChar("btnShort0", BUTTON_0_SHORT));
 		buttonsObj["short1"].set(gPrefsSettings.getUChar("btnShort1", BUTTON_1_SHORT));
 		buttonsObj["short2"].set(gPrefsSettings.getUChar("btnShort2", BUTTON_2_SHORT));
@@ -1078,6 +1421,8 @@ static void settingsToJSON(JsonObject obj, const String section) {
 		// Rotary encoder
 		JsonObject rotaryObj = obj["rotary"].to<JsonObject>();
 		rotaryObj["reverse"].set(gPrefsSettings.getBool("rotaryReverse", false));
+		rotaryObj["seekPrevDelay"].set(gPrefsSettings.getUShort("seekPrevDelay", 2000)); // ms idle before a CMD_SEEK_PREVIEW gesture auto-commits
+		rotaryObj["seekPrevSweep"].set(gPrefsSettings.getUChar("seekPrevSweep", 40)); // encoder detents for a full 0->100% sweep
 	}
 	// playlist
 	if ((section == "") || (section == "playlist")) {
@@ -1093,9 +1438,12 @@ static void settingsToJSON(JsonObject obj, const String section) {
 		batteryObj["warnLowVoltage"].set(gPrefsSettings.getFloat("wLowVoltage", s_warningLowVoltage));
 		batteryObj["indicatorLow"].set(gPrefsSettings.getFloat("vIndicatorLow", s_voltageIndicatorLow));
 		batteryObj["indicatorHi"].set(gPrefsSettings.getFloat("vIndicatorHigh", s_voltageIndicatorHigh));
-		#ifdef SHUTDOWN_ON_BAT_CRITICAL
 		batteryObj["criticalVoltage"].set(gPrefsSettings.getFloat("wCritVoltage", s_warningCriticalVoltage));
-		#endif
+		batteryObj["offsetVoltage"].set(gPrefsSettings.getFloat("offsetVoltage", s_offsetVoltage));
+		batteryObj["shutdownOnCritical"].set(gPrefsSettings.getBool("shutdownBatCrit", false)); // SHUTDOWN_ON_BAT_CRITICAL
+		batteryObj["warnSound"].set(gPrefsSettings.getBool("batWarnSound", false)); // spoken low-battery warning
+		batteryObj["warnSoundOnce"].set(gPrefsSettings.getBool("batWarnOnce", false));
+		batteryObj["warnSoundFile"].set(gPrefsSettings.getString("batWarnFile", ""));
 	#endif
 
 		batteryObj["voltageCheckInterval"].set(gPrefsSettings.getUInt("vCheckIntv", s_batteryCheckInterval));
@@ -1105,19 +1453,29 @@ static void settingsToJSON(JsonObject obj, const String section) {
 		// default factory settings NOTE: maintain the settings section structure as above to make it easier for clients to use
 		JsonObject defaultsObj = obj["defaults"].to<JsonObject>();
 		JsonObject genSettings = defaultsObj["general"].to<JsonObject>();
-		genSettings["initVolume"].set(3u); // AUDIOPLAYER_VOLUME_INIT
-		genSettings["maxVolumeSp"].set(21u); // AUDIOPLAYER_VOLUME_MAX
+		genSettings["initVolume"].set(AUDIOPLAYER_VOLUME_INIT);
+		genSettings["minVolume"].set(AUDIOPLAYER_VOLUME_MIN);
+		genSettings["maxVolumeSp"].set(AUDIOPLAYER_VOLUME_MAX);
 		genSettings["maxVolumeHp"].set(18u); // gPrefsSettings.getUInt("maxVolumeHp", 0));
 		genSettings["sleepInactivity"].set(10u); // System_MaxInactivityTime
 		genSettings["playMono"].set(false); // PLAY_MONO_SPEAKER
 		genSettings["savePosShutdown"].set(false); // SAVE_PLAYPOS_BEFORE_SHUTDOWN
 		genSettings["savePosRfidChge"].set(false); // SAVE_PLAYPOS_WHEN_RFID_CHANGE
+		genSettings["savePosInterval"].set(0); // SAVE_PLAYPOS_INTERVAL (periodic checkpoint seconds, 0 = off)
 		genSettings["playLastRfidOnReboot"].set(false); // PLAY_LAST_RFID_AFTER_REBOOT
 		genSettings["pauseIfRfidRemoved"].set(false); // PAUSE_WHEN_RFID_REMOVED
 		genSettings["dontAcceptRfidTwice"].set(false); // DONT_ACCEPT_SAME_RFID_TWICE
+		genSettings["resumeOnSameRfid"].set(false); // RESUME_ON_SAME_RFID
 		genSettings["pauseOnMinVol"].set(false); // PAUSE_ON_MIN_VOLUME
+		genSettings["nightVolLimit"].set(false); // NIGHT_MODE_VOLUME_LIMIT
 		genSettings["recoverVolBoot"].set(false); // USE_LAST_VOLUME_AFTER_REBOOT
 		genSettings["volumeCurve"].set(0u); // VOLUME_CURVE
+		genSettings["rfidReaderType"].set(0u); // RFID_READER_TYPE_RUNTIME (auto-detect)
+		genSettings["pn5180Lpcd"].set(false); // PN5180 LPCD disabled
+		genSettings["mfrc522Gain"].set(7u); // MFRC522_GAIN default (max gain)
+		genSettings["mfrc522ScanInterval"].set(100u); // RFID_SCAN_INTERVAL default
+		genSettings["pn5180Debounce"].set(500u); // PN5180 debounce (ms) default
+		genSettings["slixPrivacyPassword"].set(slixPrivacyPasswordToHex(SLIX_PRIVACY_PASSWORD_DEFAULT));
 		JsonObject eqSettings = defaultsObj["equalizer"].to<JsonObject>();
 		eqSettings["gainHighPass"].set(0);
 		eqSettings["gainBandPass"].set(0);
@@ -1126,25 +1484,21 @@ static void settingsToJSON(JsonObject obj, const String section) {
 		JsonObject ledSettings = defaultsObj["led"].to<JsonObject>();
 		ledSettings["initBrightness"].set(16u); // LED_INITIAL_BRIGHTNESS
 		ledSettings["nightBrightness"].set(2u); // LED_INITIAL_NIGHT_BRIGHTNESS
-		ledSettings["numIndicator"].set(NUM_INDICATOR_LEDS); // NUM_INDICATOR_LEDS
-		ledSettings["numControl"].set(NUM_CONTROL_LEDS); // NUM_CONTROL_LEDS
-		ledSettings["numIdleDots"].set(NUM_LEDS_IDLE_DOTS); // NUM_LEDS_IDLE_DOTS
-		ledSettings["offsetPause"].set(OFFSET_PAUSE_LEDS); // OFFSET_PAUSE_LEDS
-		ledSettings["hueStart"].set(PROGRESS_HUE_START); // PROGRESS_HUE_START
-		ledSettings["hueEnd"].set(PROGRESS_HUE_END); // PROGRESS_HUE_END
-		ledSettings["dimStates"].set(DIMMABLE_STATES); // DIMMABLE_STATES
-	#ifdef NEOPIXEL_REVERSE_ROTATION
-		ledSettings["reverseRot"].set(true);
-	#else
-		ledSettings["reverseRot"].set(false);
-	#endif
-	#ifdef LED_OFFSET
-		ledSettings["offsetStart"].set(LED_OFFSET);
-	#else
-		ledSettings["offsetStart"].set(0);
-	#endif
+		ledSettings["atmoBrightness"].set(30u); // LED_INITIAL_NIGHT_BRIGHTNESS
+		ledSettings["numIndicator"].set(24u); // NUM_INDICATOR_LEDS
+		ledSettings["numControl"].set(0u); // NUM_CONTROL_LEDS
+		ledSettings["numIdleDots"].set(4u); // NUM_LEDS_IDLE_DOTS
+		ledSettings["offsetPause"].set(false); // OFFSET_PAUSE_LEDS
+		ledSettings["rfidFlash"].set(false); // LED_FLASH_ON_RFID
+		ledSettings["hueStart"].set(85); // PROGRESS_HUE_START
+		ledSettings["hueEnd"].set(-1); // PROGRESS_HUE_END
+		ledSettings["hueAtmo"].set(10); // ATMO_HUE
+		ledSettings["satAtmo"].set(180); // ATMO_SATURATION
+		ledSettings["dimStates"].set(50u); // DIMMABLE_STATES
+		ledSettings["reverseRot"].set(false); // NEOPIXEL_REVERSE_ROTATION
+		ledSettings["offsetStart"].set(0); // LED_OFFSET
 		JsonArray colorArr = ledSettings["controlColors"].to<JsonArray>();
-		std::vector<CRGB::HTMLColorCode> controlLedColors = CONTROL_LEDS_COLORS;
+		std::vector<CRGB::HTMLColorCode> controlLedColors = {}; // CONTROL_LEDS_COLORS
 		for (uint8_t controlLed = 0; controlLed < controlLedColors.size(); controlLed++) {
 			colorArr.add(controlLedColors[controlLed]);
 		}
@@ -1177,33 +1531,52 @@ static void settingsToJSON(JsonObject obj, const String section) {
 		buttonsSettings["multi34"].set(BUTTON_MULTI_34);
 		buttonsSettings["multi35"].set(BUTTON_MULTI_35);
 		buttonsSettings["multi45"].set(BUTTON_MULTI_45);
+		for (uint8_t i = 0; i < 6; i++) { // "hold button + turn encoder" gestures
+			char jsonCw[10], jsonCcw[11];
+			snprintf(jsonCw, sizeof(jsonCw), "rotCw%u", i);
+			snprintf(jsonCcw, sizeof(jsonCcw), "rotCcw%u", i);
+			buttonsSettings[jsonCw].set(Button_GetRotaryActionDefault(i, true));
+			buttonsSettings[jsonCcw].set(Button_GetRotaryActionDefault(i, false));
+		}
 #ifdef USEROTARY_ENABLE
 		JsonObject rotarySettings = defaultsObj["rotary"].to<JsonObject>();
 		rotarySettings["reverse"].set(false); // REVERSE_ROTARY
+		rotarySettings["seekPrevDelay"].set(2000);
+		rotarySettings["seekPrevSweep"].set(40);
 #endif
 		JsonObject playlistSettings = defaultsObj["playlist"].to<JsonObject>();
 		playlistSettings["sortMode"].set(EnumUtils::underlying_value(AUDIOPLAYER_PLAYLIST_SORT_MODE_DEFAULT));
+		playlistSettings["recDepth"].set(2u);
 #ifdef BATTERY_MEASURE_ENABLE
 		JsonObject batSettings = defaultsObj["battery"].to<JsonObject>();
 	#ifdef MEASURE_BATTERY_VOLTAGE
 		batSettings["warnLowVoltage"].set(s_warningLowVoltage);
 		batSettings["indicatorLow"].set(s_voltageIndicatorLow);
 		batSettings["indicatorHi"].set(s_voltageIndicatorHigh);
-		#ifdef SHUTDOWN_ON_BAT_CRITICAL
 		batSettings["criticalVoltage"].set(s_warningCriticalVoltage);
-		#endif
+		batSettings["offsetVoltage"].set(s_offsetVoltage);
+		batSettings["shutdownOnCritical"].set(false); // SHUTDOWN_ON_BAT_CRITICAL
+		batSettings["warnSound"].set(false);
+		batSettings["warnSoundOnce"].set(false);
+		batSettings["warnSoundFile"].set("");
 	#endif
 		batSettings["voltageCheckInterval"].set(s_batteryCheckInterval);
 #endif
+	}
+	// MediaHub
+	if ((section == "") || (section == "mediahub")) {
+		JsonObject mediaHubObj = obj["mediahub"].to<JsonObject>();
+		mediaHubObj["askUnknown"].set(MediaHub_IsAskUnknownEnabled());
+		mediaHubObj["showDir"].set(MediaHub_IsShowDirEnabled());
 	}
 // FTP
 #ifdef FTP_ENABLE
 	if ((section == "") || (section == "ftp")) {
 		JsonObject ftpObj = obj["ftp"].to<JsonObject>();
 		ftpObj["username"] = gPrefsSettings.getString("ftpuser", "-1");
-		ftpObj["password"] = gPrefsSettings.getString("ftppassword", "-1");
+		ftpObj["passwordSet"].set(gPrefsSettings.getString("ftppassword", "").length() > 0); // write-only, see JSONToSettings()
 		ftpObj["maxUserLength"].set(ftpUserLength - 1);
-		ftpObj["maxPwdLength"].set(ftpUserLength - 1);
+		ftpObj["maxPwdLength"].set(ftpPasswordLength - 1);
 	}
 #endif
 // MQTT
@@ -1221,7 +1594,7 @@ static void settingsToJSON(JsonObject obj, const String section) {
 		mqttObj["server"] = gPrefsSettings.getString("mqttServer", "-1");
 		mqttObj["port"].set(gPrefsSettings.getUInt("mqttPort", 0));
 		mqttObj["username"] = gPrefsSettings.getString("mqttUser", "-1");
-		mqttObj["password"] = gPrefsSettings.getString("mqttPassword", "-1");
+		mqttObj["passwordSet"].set(gPrefsSettings.getString("mqttPassword", "").length() > 0); // write-only, see JSONToSettings()
 		mqttObj["maxUserLength"].set(mqttUserLength - 1);
 		mqttObj["maxPwdLength"].set(mqttPasswordLength - 1);
 		mqttObj["maxClientIdLength"].set(mqttClientIdLength - 1);
@@ -1263,8 +1636,16 @@ void handleGetInfo(AsyncWebServerRequest *request) {
 		JsonObject softwareObj = infoObj["software"].to<JsonObject>();
 		softwareObj["version"] = (String) softwareRevision;
 		softwareObj["git"] = (String) gitRevision;
+		softwareObj["branch"] = (String) gitBranch;
 		softwareObj["arduino"] = String(ESP_ARDUINO_VERSION_MAJOR) + "." + String(ESP_ARDUINO_VERSION_MINOR) + "." + String(ESP_ARDUINO_VERSION_PATCH);
 		softwareObj["idf"] = String(ESP.getSdkVersion());
+		softwareObj["platform"] = (String) espuinoPlatform;
+		softwareObj["customBuild"] = espuinoCustomBuild;
+#ifdef BOARD_HAS_16MB_FLASH_AND_OTA_SUPPORT
+		softwareObj["otaSupported"] = true;
+#else
+		softwareObj["otaSupported"] = false;
+#endif
 	}
 	// hardware
 	if ((section == "") || (section == "hardware")) {
@@ -1278,10 +1659,34 @@ void handleGetInfo(AsyncWebServerRequest *request) {
 		JsonObject memoryObj = infoObj["memory"].to<JsonObject>();
 		memoryObj["freeHeap"] = ESP.getFreeHeap();
 		memoryObj["largestFreeBlock"] = (uint32_t) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-#ifdef BOARD_HAS_PSRAM
 		memoryObj["freePSRam"] = ESP.getFreePsram();
 		memoryObj["largestFreePSRamBlock"] = String(ESP.getMaxAllocPsram());
-#endif
+	}
+	// SD card
+	if ((section == "") || (section == "sdcard")) {
+		JsonObject sdCardObj = infoObj["sdcard"].to<JsonObject>();
+		const bool available = SdCard_IsMounted();
+		const uint64_t totalBytes = available ? SdCard_GetTotalSize() : 0;
+		const uint64_t usedBytesRaw = available ? SdCard_GetUsedSize() : 0;
+		const bool statsAvailable = totalBytes > 0 && usedBytesRaw <= totalBytes;
+		const uint64_t usedBytes = statsAvailable ? usedBytesRaw : 0;
+		const uint64_t freeBytes = statsAvailable ? totalBytes - usedBytes : 0;
+
+		// Send byte counts as decimal strings. This keeps all 64 bits intact,
+		// independent of JSON-number configuration; the browser converts them
+		// with Number(...) before formatting.
+		char totalBytesText[24];
+		char usedBytesText[24];
+		char freeBytesText[24];
+		snprintf(totalBytesText, sizeof(totalBytesText), "%llu", static_cast<unsigned long long>(totalBytes));
+		snprintf(usedBytesText, sizeof(usedBytesText), "%llu", static_cast<unsigned long long>(usedBytes));
+		snprintf(freeBytesText, sizeof(freeBytesText), "%llu", static_cast<unsigned long long>(freeBytes));
+
+		sdCardObj["available"] = available;
+		sdCardObj["statsAvailable"] = statsAvailable;
+		sdCardObj["totalBytes"] = totalBytesText;
+		sdCardObj["usedBytes"] = usedBytesText;
+		sdCardObj["freeBytes"] = freeBytesText;
 	}
 	// wifi
 	if ((section == "") || (section == "wifi")) {
@@ -1323,6 +1728,7 @@ void handleGetInfo(AsyncWebServerRequest *request) {
 	if (response->overflowed()) {
 		// JSON buffer too small for data
 		Log_Println(jsonbufferOverflow, LOGLEVEL_ERROR);
+		delete response; // never handed to send(), so nobody else frees it
 		request->send(500);
 		return;
 	}
@@ -1346,6 +1752,7 @@ void handleGetSettings(AsyncWebServerRequest *request) {
 	if (response->overflowed()) {
 		// JSON buffer too small for data
 		Log_Println(jsonbufferOverflow, LOGLEVEL_ERROR);
+		delete response; // never handed to send(), so nobody else frees it
 		request->send(500);
 		return;
 	}
@@ -1356,8 +1763,11 @@ void handleGetSettings(AsyncWebServerRequest *request) {
 // handle post settings
 void handlePostSettings(AsyncWebServerRequest *request, JsonVariant &json) {
 	const JsonObject &jsonObj = json.as<JsonObject>();
-	bool succ = JSONToSettings(jsonObj);
-	if (succ) {
+	WebsocketCodeType res = JSONToSettings(jsonObj);
+	if (res != WebsocketCodeType::Error) {
+		if (res != WebsocketCodeType::Ok && res != WebsocketCodeType::Silent) {
+			Web_SendWebsocketData(0, res);
+		}
 		request->send(200);
 	} else {
 		request->send(500, "text/plain; charset=utf-8", "error saving settings");
@@ -1393,13 +1803,13 @@ void handleDebugRequest(AsyncWebServerRequest *request) {
 #ifdef CONFIG_FREERTOS_USE_TRACE_FACILITY
 	JsonObject infoObj = response->getRoot();
 	// task runtime info
-	TaskStatus_t task_status_arr[20];
 	uint32_t pulTotalRunTime;
-	uint32_t taskNum = uxTaskGetNumberOfTasks();
+	uint32_t taskCount = uxTaskGetNumberOfTasks();
+	std::vector<TaskStatus_t> task_status_arr(taskCount + 5);
 
-	Log_Printf(LOGLEVEL_DEBUG, "number of tasks: %u", taskNum);
+	Log_Printf(LOGLEVEL_DEBUG, "number of tasks: %u", taskCount);
 
-	uxTaskGetSystemState(task_status_arr, 20, &pulTotalRunTime);
+	uint32_t taskNum = uxTaskGetSystemState(task_status_arr.data(), task_status_arr.size(), &pulTotalRunTime);
 
 	JsonObject tasksObj = infoObj["tasks"].to<JsonObject>();
 	tasksObj["taskCount"] = taskNum;
@@ -1421,6 +1831,7 @@ void handleDebugRequest(AsyncWebServerRequest *request) {
 	if (response->overflowed()) {
 		// JSON buffer too small for data
 		Log_Println(jsonbufferOverflow, LOGLEVEL_ERROR);
+		delete response; // never handed to send(), so nobody else frees it
 		request->send(500);
 		return;
 	}
@@ -1430,22 +1841,18 @@ void handleDebugRequest(AsyncWebServerRequest *request) {
 
 // Takes inputs from webgui, parses JSON and saves values in NVS
 // If operation was successful (NVS-write is verified) true is returned
-bool processJsonRequest(char *_serialJson) {
+WebsocketCodeType processJsonRequest(char *_serialJson) {
 	if (!_serialJson) {
-		return false;
+		return WebsocketCodeType::Error;
 	}
-#ifdef BOARD_HAS_PSRAM
 	SpiRamAllocator allocator;
 	JsonDocument doc(&allocator);
-#else
-	JsonDocument doc;
-#endif
 
 	DeserializationError error = deserializeJson(doc, _serialJson);
 
 	if (error) {
 		Log_Printf(LOGLEVEL_ERROR, jsonErrorMsg, error.c_str());
-		return false;
+		return WebsocketCodeType::Error;
 	}
 
 	JsonObject obj = doc.as<JsonObject>();
@@ -1462,12 +1869,10 @@ void Web_SendWebsocketData(uint32_t client, WebsocketCodeType code) {
 		// we do not have any webclient connected
 		return;
 	}
-#ifdef BOARD_HAS_PSRAM
+
 	SpiRamAllocator allocator;
 	JsonDocument doc(&allocator);
-#else
-	JsonDocument doc;
-#endif
+
 	JsonObject object = doc.to<JsonObject>();
 
 	if (code == WebsocketCodeType::Ok) {
@@ -1476,6 +1881,8 @@ void Web_SendWebsocketData(uint32_t client, WebsocketCodeType code) {
 		object["status"] = "error";
 	} else if (code == WebsocketCodeType::Dropout) {
 		object["status"] = "dropout";
+	} else if (code == WebsocketCodeType::NotAllowedInCurrentMode) {
+		object["status"] = "not_allowed_in_current_mode";
 	} else if (code == WebsocketCodeType::CurrentRfid) {
 		object["rfidId"] = gCurrentRfidTagId;
 	} else if (code == WebsocketCodeType::Pong) {
@@ -1509,6 +1916,10 @@ void Web_SendWebsocketData(uint32_t client, WebsocketCodeType code) {
 		entry["posPercent"] = gPlayProperties.currentRelPos;
 		entry["time"] = AudioPlayer_GetCurrentTime();
 		entry["duration"] = AudioPlayer_GetFileDuration();
+	} else if (code == WebsocketCodeType::BluetoothScanInProgress) {
+		object["bt_scan"] = "in_progress";
+	} else if (code == WebsocketCodeType::BluetoothScanComplete) {
+		object["bt_scan"] = "complete";
 	};
 
 	if (doc.overflowed()) {
@@ -1561,15 +1972,13 @@ void onWebsocketEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsE
 			// the whole message is in a single frame and we got all of it's data
 			// Serial.printf("ws[%s][%u] %s-message[%llu]: ", server->url(), client->id(), (info->opcode == WS_TEXT) ? "text" : "binary", info->len);
 
-			if (processJsonRequest((char *) data)) {
-				if (data && (strncmp((char *) data, "track", 5))) { // Don't send back ok-feedback if track's name is requested in background
-					Web_SendWebsocketData(client->id(), WebsocketCodeType::Ok);
-				}
-			}
-
 			if (info->opcode == WS_TEXT) {
-				data[len] = 0;
+				data[len] = 0; // processJsonRequest() expects a C string
 				// Serial.printf("%s\n", (char *)data);
+				WebsocketCodeType result = processJsonRequest((char *) data);
+				if (result != WebsocketCodeType::Error && result != WebsocketCodeType::Silent) {
+					Web_SendWebsocketData(client->id(), result);
+				}
 			} else {
 				for (size_t i = 0; i < info->len; i++) {
 					Serial.printf("%02x ", data[i]);
@@ -1580,25 +1989,22 @@ void onWebsocketEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsE
 	}
 }
 
-// Handles file upload request from the explorer
-// requires a GET parameter path, as directory path to the file
-void explorerHandleFileUpload(AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len, bool final) {
-
+// Handles a raw (non-multipart) file upload request from the explorer.
+// requires a GET parameter path (folder + filename) for the target file.
+// One request per file; the client loops over multiple files sequentially
+// since only one upload can be in flight at a time (shared buffers below).
+static void explorerHandleFileUpload(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
 	System_UpdateActivityTimer();
 
-	// New File
-	if (!index) {
-		String utf8Folder = "/";
-		String utf8FilePath;
+	if (index == 0) {
+		uploadAborted = false;
+
+		String filePath = "/";
 		if (request->hasParam("path")) {
-			const AsyncWebParameter *param = request->getParam("path");
-			utf8Folder = param->value() + "/";
+			filePath = request->getParam("path")->value();
 		}
-		utf8FilePath = utf8Folder + filename;
 
-		const char *filePath = utf8FilePath.c_str();
-
-		Log_Printf(LOGLEVEL_INFO, writingFile, filePath);
+		Log_Printf(LOGLEVEL_INFO, writingFile, filePath.c_str());
 
 		if (!allocateDoubleBuffer()) {
 			// we failed to allocate enough memory
@@ -1607,9 +2013,11 @@ void explorerHandleFileUpload(AsyncWebServerRequest *request, String filename, s
 			return;
 		}
 
-		// Create Queue for receiving a signal from the store task as synchronisation
 		if (explorerFileUploadFinished == NULL) {
 			explorerFileUploadFinished = xSemaphoreCreateBinary();
+		} else {
+			// make sure semaphore is empty
+			xSemaphoreTake(explorerFileUploadFinished, 0);
 		}
 
 		// reset buffers
@@ -1620,8 +2028,7 @@ void explorerHandleFileUpload(AsyncWebServerRequest *request, String filename, s
 			buffer_full[i] = false;
 		}
 
-		// Create Task for handling the storage of the data
-		const char *filePathCopy = x_strdup(filePath);
+		const char *filePathCopy = x_strdup(filePath.c_str());
 		xTaskCreatePinnedToCore(
 			explorerHandleFileStorageTask, /* Function to implement the task */
 			"fileStorageTask", /* Name of the task */
@@ -1632,17 +2039,24 @@ void explorerHandleFileUpload(AsyncWebServerRequest *request, String filename, s
 			1 /* Core where the task should run */
 		);
 
-		// register for early disconnect events
 		request->onDisconnect([]() {
-			// client went away before we were finished...
-			// trigger task suicide, since we can not use Log_Println here
 			xTaskNotify(fileStorageTaskHandle, 2u, eSetValueWithOverwrite);
 		});
+	}
+
+	if (uploadAborted) {
+		if (!request->_tempObject) {
+			handleUploadError(request, 500);
+		}
+		return;
 	}
 
 	if (len) {
 		// wait till buffer is ready
 		while (buffer_full[index_buffer_write]) {
+			if (uploadAborted) {
+				return;
+			}
 			vTaskDelay(2u);
 		}
 
@@ -1665,6 +2079,9 @@ void explorerHandleFileUpload(AsyncWebServerRequest *request, String filename, s
 			if (len_to_write < len) {
 				// wait till new buffer is ready
 				while (buffer_full[index_buffer_write]) {
+					if (uploadAborted) {
+						return;
+					}
 					vTaskDelay(2u);
 				}
 				size_t len_left_to_write = len - len_to_write;
@@ -1674,58 +2091,56 @@ void explorerHandleFileUpload(AsyncWebServerRequest *request, String filename, s
 		}
 	}
 
-	if (final) {
+	if (index + len >= total) {
+		if (uploadAborted) {
+			handleUploadError(request, 500);
+			return;
+		}
 		// if file not completely done yet, signal that buffer is filled
 		if (size_in_buffer[index_buffer_write] > 0) {
 			buffer_full[index_buffer_write] = true;
 		}
 		// notify storage task that last data was stored on the ring buffer
 		xTaskNotify(fileStorageTaskHandle, 1u, eSetValueWithOverwrite);
-		// watit until the storage task is sending the signal to finish
-		xSemaphoreTake(explorerFileUploadFinished, portMAX_DELAY);
+		// wait until the storage task is sending the signal to finish
+		if (xSemaphoreTake(explorerFileUploadFinished, pdMS_TO_TICKS(30000)) != pdTRUE) {
+			// timeout, something went wrong
+			Log_Println(webTxCanceled, LOGLEVEL_ERROR);
+			handleUploadError(request, 500);
+			return;
+		}
 	}
-}
-
-// feed the watchdog timer without delay
-void feedTheDog(void) {
-#if defined(SD_MMC_1BIT_MODE) && defined(CONFIG_IDF_TARGET_ESP32) && (ESP_ARDUINO_VERSION_MAJOR < 3)
-	// feed dog 0
-	TIMERG0.wdt_wprotect = TIMG_WDT_WKEY_VALUE; // write enable
-	TIMERG0.wdt_feed = 1; // feed dog
-	TIMERG0.wdt_wprotect = 0; // write protect
-	// feed dog 1
-	TIMERG1.wdt_wprotect = TIMG_WDT_WKEY_VALUE; // write enable
-	TIMERG1.wdt_feed = 1; // feed dog
-	TIMERG1.wdt_wprotect = 0; // write protect
-#else
-	// Without delay upload-feature is broken for SD via SPI (for whatever reason...)
-	vTaskDelay(portTICK_PERIOD_MS * 11);
-#endif
 }
 
 // task for writing uploaded data from buffer to SD
 // parameter contains the target file path and must be freed by the task.
-void explorerHandleFileStorageTask(void *parameter) {
+static void explorerHandleFileStorageTask(void *parameter) {
 	const char *filePath = (const char *) parameter;
 	File uploadFile;
 	size_t bytesOk = 0;
-	size_t bytesNok = 0;
 	uint32_t chunkCount = 0;
 	uint32_t transferStartTimestamp = millis();
 	uint32_t lastUpdateTimestamp = millis();
-	uint32_t maxUploadDelay = 20; // After this delay (in seconds) task will be deleted as transfer is considered to be finally broken
+	uint32_t maxUploadDelay = 30; // After this delay (in seconds) task will be deleted as transfer is considered to be finally broken
 
 	BaseType_t uploadFileNotification;
 	uint32_t uploadFileNotificationValue;
-	uploadFile = gFSystem.open(filePath, "w", true); // open file with create=true to make sure parent directories are created
-	uploadFile.setBufferSize(chunk_size);
 
 	// pause some tasks to get more free CPU time for the upload
-	Audio_TaskPause();
-	Led_TaskPause();
-	Rfid_TaskPause();
+	System_PauseTasksDuringUpload(true);
+
+	uploadFile = gFSystem.open(filePath, "w", true); // open file with create=true to make sure parent directories are created
+	if (uploadFile) {
+		uploadFile.setBufferSize(chunk_size);
+	} else {
+		Log_Printf(LOGLEVEL_ERROR, "Failed to open file %s for writing!", filePath);
+		uploadAborted = true;
+	}
 
 	for (;;) {
+		if (uploadAborted) {
+			break;
+		}
 		// check buffer is full with enough data or all data already sent
 		uploadFileNotification = xTaskNotifyWait(0, 0, &uploadFileNotificationValue, 0);
 		if ((buffer_full[index_buffer_read]) || (uploadFileNotification == pdPASS && uploadFileNotificationValue == 1u)) {
@@ -1733,40 +2148,56 @@ void explorerHandleFileStorageTask(void *parameter) {
 			while (buffer_full[index_buffer_read]) {
 				chunkCount++;
 				size_t item_size = size_in_buffer[index_buffer_read];
-				if (!uploadFile.write(buffer[index_buffer_read], item_size)) {
-					bytesNok += item_size;
-					feedTheDog();
+				size_t written = 0;
+				if (item_size > 0) {
+					const uint8_t maxRetries = 3;
+					for (uint8_t attempt = 0; attempt < maxRetries && written != item_size; attempt++) {
+						if (attempt > 0) {
+							Log_Printf(LOGLEVEL_DEBUG, "Write retry %u for chunk %zu on %s", attempt, chunkCount, filePath);
+							vTaskDelay(pdMS_TO_TICKS(20 * attempt)); // backoff: 20ms, 40ms
+						}
+						written = uploadFile.write(buffer[index_buffer_read], item_size);
+					}
+				}
+
+				if (item_size > 0 && written != item_size) {
+					Log_Printf(LOGLEVEL_ERROR, "Write error during upload of %s! (expected %u, wrote %u after retries)",
+						filePath, item_size, (uint32_t) written);
+					uploadAborted = true;
+					break;
 				} else {
-					bytesOk += item_size;
+					bytesOk += written;
 				}
 				// update handling of buffers
 				size_in_buffer[index_buffer_read] = 0;
 				buffer_full[index_buffer_read] = 0;
 				index_buffer_read = (index_buffer_read + 1) % nr_of_buffers;
+				if (chunkCount % 64 == 0) {
+					uploadFile.flush();
+					System_UpdateActivityTimer();
+				}
 				// update timestamp
 				lastUpdateTimestamp = millis();
 			}
 
 			if (uploadFileNotification == pdPASS) {
-				uploadFile.close();
-				Log_Printf(LOGLEVEL_INFO, fileWritten, filePath, bytesNok + bytesOk, (millis() - transferStartTimestamp), (bytesNok + bytesOk) / (millis() - transferStartTimestamp));
-				Log_Printf(LOGLEVEL_DEBUG, "Bytes [ok] %zu / [not ok] %zu, Chunks: %zu\n", bytesOk, bytesNok, chunkCount);
+				if (uploadFile) {
+					uploadFile.close();
+				}
+				Log_Printf(LOGLEVEL_INFO, fileWritten, filePath, bytesOk, (millis() - transferStartTimestamp), (bytesOk) / (millis() - transferStartTimestamp));
+				Log_Printf(LOGLEVEL_DEBUG, "Bytes [ok] %zu, Chunks: %zu\n", bytesOk, chunkCount);
 				// done exit loop to terminate
 				break;
 			}
 		} else {
-			if (lastUpdateTimestamp + maxUploadDelay * 1000 < millis() || (uploadFileNotification == pdPASS && uploadFileNotificationValue == 2u)) {
+			if ((lastUpdateTimestamp + (maxUploadDelay * 1000)) < millis() || ((uploadFileNotification == pdPASS) && (uploadFileNotificationValue == 2u))) {
 				Log_Println(webTxCanceled, LOGLEVEL_ERROR);
-				free(parameter);
-				// resume the paused tasks
-				Led_TaskResume();
-				Audio_TaskResume();
-				Rfid_TaskResume();
-				// destroy double buffer memory, since the upload was interrupted
-				destroyDoubleBuffer();
-				// just delete task without signaling (abort)
-				vTaskDelete(NULL);
-				return;
+				if (uploadFile) {
+					uploadFile.close();
+				}
+				uploadAborted = true;
+				xSemaphoreGive(explorerFileUploadFinished);
+				break;
 			}
 			vTaskDelay(portTICK_PERIOD_MS * 2);
 			continue;
@@ -1774,11 +2205,11 @@ void explorerHandleFileStorageTask(void *parameter) {
 	}
 	free(parameter);
 	// resume the paused tasks
-	Led_TaskResume();
-	Audio_TaskResume();
-	Rfid_TaskResume();
+	System_PauseTasksDuringUpload(false);
+	System_UpdateActivityTimer();
 	// send signal to upload function to terminate
 	xSemaphoreGive(explorerFileUploadFinished);
+	fileStorageTaskHandle = NULL;
 	vTaskDelete(NULL);
 }
 
@@ -1807,11 +2238,14 @@ void explorerHandleListRequest(AsyncWebServerRequest *request) {
 
 	if (!root) {
 		Log_Println(failedToOpenDirectory, LOGLEVEL_DEBUG);
+		request->send(404);
 		return;
 	}
 
 	if (!root.isDirectory()) {
 		Log_Println(notADirectory, LOGLEVEL_DEBUG);
+		root.close();
+		request->send(400);
 		return;
 	}
 
@@ -1828,24 +2262,33 @@ void explorerHandleListRequest(AsyncWebServerRequest *request) {
 		}
 	}
 
+	const bool showMediaHubDir = MediaHub_IsShowDirEnabled();
 	bool isDir = false;
-	String MyfileName = root.getNextFileName(&isDir);
+	String MyfileName = gFSystem.nextFileName(root, &isDir);
 	while (MyfileName != "") {
-		// ignore hidden folders, e.g. MacOS spotlight files
-		if (!MyfileName.startsWith("/.")) {
+		// Ignore hidden entries, e.g. MacOS spotlight files. Tested on the entry's own
+		// name, not the full path MyfileName holds: a path-based test only ever caught
+		// the top level, so a dot-entry inside a folder slipped through while the
+		// contents of a revealed folder stayed hidden. MediaHub's folder is the one
+		// exception, and only when asked for - it holds the manifest cache and the
+		// synced media and is worth looking into.
+		const String entryName = MyfileName.substring(MyfileName.lastIndexOf('/') + 1);
+		if (!entryName.startsWith(".") || (showMediaHubDir && MyfileName.startsWith(MediaHub_RootDir))) {
 			JsonObject entry = obj.add<JsonObject>();
-			entry["name"] = MyfileName.substring(MyfileName.lastIndexOf('/') + 1);
+			entry["name"] = entryName;
 			if (isDir) {
 				entry["dir"].set(true);
 			}
 		}
-		MyfileName = root.getNextFileName(&isDir);
+		MyfileName = gFSystem.nextFileName(root, &isDir);
+		esp_task_wdt_reset(); // async_tcp is watchdog-subscribed; large folders on a slow card take a while
 	}
 	root.close();
 
 	if (response->overflowed()) {
 		// JSON buffer too small for data
 		Log_Println(jsonbufferOverflow, LOGLEVEL_ERROR);
+		delete response; // never handed to send(), so nobody else frees it
 		request->send(500);
 		return;
 	}
@@ -1861,7 +2304,7 @@ bool explorerDeleteDirectory(File dir) {
 		if (file.isDirectory()) {
 			explorerDeleteDirectory(file);
 		} else {
-			gFSystem.remove(file.path());
+			gFSystem.remove(file);
 		}
 
 		file = dir.openNextFile();
@@ -1869,7 +2312,7 @@ bool explorerDeleteDirectory(File dir) {
 		esp_task_wdt_reset();
 	}
 
-	return gFSystem.rmdir(dir.path());
+	return gFSystem.rmdir(dir);
 }
 
 // Handles download request of a file
@@ -1931,6 +2374,7 @@ void explorerHandleDeleteRequest(AsyncWebServerRequest *request) {
 	if (request->hasParam("path")) {
 		const AsyncWebParameter *param;
 		param = request->getParam("path");
+		System_UpdateActivityTimer();
 		const char *filePath = param->value().c_str();
 		if (gFSystem.exists(filePath)) {
 			// stop playback, file to delete might be in use
@@ -1964,6 +2408,7 @@ void explorerHandleDeleteRequest(AsyncWebServerRequest *request) {
 void explorerHandleCreateRequest(AsyncWebServerRequest *request) {
 	if (request->hasParam("path")) {
 		const AsyncWebParameter *param;
+		System_UpdateActivityTimer();
 		param = request->getParam("path");
 		const char *filePath = param->value().c_str();
 		if (gFSystem.mkdir(filePath)) {
@@ -1984,6 +2429,7 @@ void explorerHandleRenameRequest(AsyncWebServerRequest *request) {
 	if (request->hasParam("srcpath") && request->hasParam("dstpath")) {
 		const AsyncWebParameter *srcPath;
 		const AsyncWebParameter *dstPath;
+		System_UpdateActivityTimer();
 		srcPath = request->getParam("srcpath");
 		dstPath = request->getParam("dstpath");
 		const char *srcFullFilePath = srcPath->value().c_str();
@@ -2012,16 +2458,26 @@ void explorerHandleAudioRequest(AsyncWebServerRequest *request) {
 	String playModeString;
 	uint32_t playMode;
 	if (request->hasParam("path") && request->hasParam("playmode")) {
+		if (!System_IsWebControlAllowed()) {
+			Log_Println(notAllowedInCurrentMode, LOGLEVEL_NOTICE);
+			Web_SendWebsocketData(0, WebsocketCodeType::NotAllowedInCurrentMode);
+			request->send(200);
+			return;
+		}
 		param = request->getParam("path");
 		const char *filePath = param->value().c_str();
 		param = request->getParam("playmode");
 		playModeString = param->value();
 
 		playMode = atoi(playModeString.c_str());
-		if (gPlayProperties.dontAcceptRfidTwice) {
-			Rfid_ResetOldRfid();
+		// Only queued here: building the playlist scans the SD card, which must not run in this
+		// watchdog-subscribed async_tcp task, nor in parallel to the loop() task doing the same.
+		if (!AudioPlayer_RequestPlaylist(filePath, playMode)) {
+			Log_Printf(LOGLEVEL_ERROR, "AUDIO: Cannot play %s", filePath);
+			request->send(400);
+			return;
 		}
-		AudioPlayer_SetPlaylist(filePath, 0, playMode, 0);
+		Rfid_ResetLastTag(); // Another playlist is loaded now: re-applying the last tag must reload it, not toggle pause
 	} else {
 		Log_Println("AUDIO: No path variable set", LOGLEVEL_ERROR);
 	}
@@ -2048,6 +2504,89 @@ void handleGetSavedSSIDs(AsyncWebServerRequest *request) {
 
 	response->setLength();
 	request->send(response);
+}
+
+// Map an 802.11 disconnect reason code onto a coarse, user-explainable class.
+// The page translates the class into a localized message; the raw code is
+// reported alongside for the curious/for support.
+static const char *classifyDisconnectReason(uint8_t reason) {
+	switch (reason) {
+		case 0: // no disconnect event: association held, but no IP arrived
+			return "timeout";
+		case WIFI_REASON_AUTH_EXPIRE:
+		case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+		case WIFI_REASON_GROUP_KEY_UPDATE_TIMEOUT:
+		case WIFI_REASON_IE_IN_4WAY_DIFFERS:
+		case WIFI_REASON_AUTH_FAIL:
+		case WIFI_REASON_HANDSHAKE_TIMEOUT:
+			return "wrong_password";
+		case WIFI_REASON_NO_AP_FOUND:
+		case 210: // NO_AP_FOUND_IN_RSSI_THRESHOLD (IDF >= 5.3)
+		case 211: // NO_AP_FOUND_IN_AUTHMODE_THRESHOLD
+		case 212: // NO_AP_FOUND_IN_BAND
+		case 213: // NO_AP_FOUND_W_COMPATIBLE_SECURITY
+			return "not_found";
+		case WIFI_REASON_ASSOC_TOOMANY:
+		case WIFI_REASON_802_1X_AUTH_FAILED:
+		case WIFI_REASON_CIPHER_SUITE_REJECTED:
+		case WIFI_REASON_ASSOC_FAIL:
+		case WIFI_REASON_CONNECTION_FAIL:
+			return "rejected";
+		default:
+			return "other";
+	}
+}
+
+// Current WiFi state plus diagnostics of the last failed connection attempt.
+// Used by the accesspoint page to tell the user why their credentials didn't
+// work instead of silently falling back to the setup AP.
+void handleGetWifiStatus(AsyncWebServerRequest *request) {
+	AsyncJsonResponse *response = new AsyncJsonResponse();
+	JsonObject obj = response->getRoot();
+
+	obj["state"] = Wlan_GetConnectState();
+	if (Wlan_IsConnected()) {
+		obj["ssid"] = Wlan_GetCurrentSSID();
+		obj["ip"] = Wlan_GetIpAddress();
+	}
+
+	String failSsid;
+	uint8_t failReason;
+	if (Wlan_GetLastFailure(failSsid, failReason)) {
+		JsonObject fail = obj["last_failure"].to<JsonObject>();
+		fail["ssid"] = failSsid;
+		fail["reason"] = failReason;
+		fail["class"] = classifyDisconnectReason(failReason);
+	}
+
+	// live connection test (started via POST /wifitest from the setup page)
+	const char *testPhase = Wlan_GetTestPhase();
+	if (strcmp(testPhase, "idle") != 0) {
+		JsonObject test = obj["test"].to<JsonObject>();
+		test["phase"] = testPhase;
+		test["ssid"] = Wlan_GetTestSsid();
+		if (strcmp(testPhase, "failed") == 0) {
+			const uint8_t reason = Wlan_GetTestReason();
+			test["reason"] = reason;
+			test["class"] = classifyDisconnectReason(reason);
+		} else if (strcmp(testPhase, "success") == 0) {
+			test["ip"] = Wlan_GetIpAddress();
+		}
+	}
+
+	response->setLength();
+	request->send(response);
+}
+
+// Start a live connection test while in AP mode. Body: {"ssid": "..."} —
+// the credentials must have been saved via POST /savedSSIDs beforehand.
+void handlePostWifiTest(AsyncWebServerRequest *request, JsonVariant &json) {
+	const char *ssid = json["ssid"].as<const char *>();
+	if (!ssid || !Wlan_StartConnectionTest(ssid)) {
+		request->send(400);
+		return;
+	}
+	request->send(200);
 }
 
 void handlePostSavedSSIDs(AsyncWebServerRequest *request, JsonVariant &json) {
@@ -2079,6 +2618,10 @@ void handlePostSavedSSIDs(AsyncWebServerRequest *request, JsonVariant &json) {
 }
 
 void handleDeleteSavedSSIDs(AsyncWebServerRequest *request) {
+	if (!request->hasParam("ssid")) {
+		request->send(400, "text/plain; charset=utf-8", "missing parameter: ssid");
+		return;
+	}
 	const AsyncWebParameter *p = request->getParam("ssid");
 	const String ssid = p->value();
 
@@ -2110,7 +2653,11 @@ void handleGetWiFiConfig(AsyncWebServerRequest *request) {
 	bool scanWifiOnStart = gPrefsSettings.getBool("ScanWiFiOnStart", false);
 
 	obj["hostname"] = Wlan_GetHostname();
+	obj["maxHostnameLength"].set(hostnameMaxLength);
 	obj["scanOnStart"].set(scanWifiOnStart);
+	obj["apSSID"] = Wlan_GetApSSID();
+	obj["apPasswordSet"].set(Wlan_GetApPassword().length() > 0); // write-only, see handlePostWiFiConfig()
+	obj["apTimeout"] = Wlan_GetApTimeoutMinutes();
 
 	response->setLength();
 	request->send(response);
@@ -2119,19 +2666,42 @@ void handleGetWiFiConfig(AsyncWebServerRequest *request) {
 void handlePostWiFiConfig(AsyncWebServerRequest *request, JsonVariant &json) {
 	const JsonObject &jsonObj = json.as<JsonObject>();
 
+	// Every field is optional and a missing one keeps its stored value: the access-point setup page only
+	// sends the hostname, and the AP password is write-only (handleGetWiFiConfig() only says whether one
+	// is stored). An empty AP password is a deliberate choice -- it opens the access point.
 	// always perform perform a WiFi scan on startup?
-	bool alwaysScan = jsonObj["scanOnStart"];
-	gPrefsSettings.putBool("ScanWiFiOnStart", alwaysScan);
+	if (jsonObj["scanOnStart"].is<bool>()) {
+		gPrefsSettings.putBool("ScanWiFiOnStart", jsonObj["scanOnStart"].as<bool>());
+	}
 
 	// hostname
-	String strHostname = jsonObj["hostname"];
+	String strHostname = jsonObj["hostname"].is<const char *>() ? jsonObj["hostname"].as<String>() : Wlan_GetHostname();
 	if (!Wlan_ValidateHostname(strHostname)) {
 		Log_Println("hostname validation failed", LOGLEVEL_ERROR);
 		request->send(400, "text/plain; charset=utf-8", "hostname validation failed");
 		return;
 	}
 
+	// ESPuino's own access-point (used as fallback when no known WiFi is available)
+	String strApSSID = jsonObj["apSSID"].is<const char *>() ? jsonObj["apSSID"].as<String>() : Wlan_GetApSSID();
+	if (!Wlan_ValidateApSSID(strApSSID)) {
+		Log_Println("AP SSID validation failed", LOGLEVEL_ERROR);
+		request->send(400, "text/plain; charset=utf-8", "AP SSID validation failed");
+		return;
+	}
+	String strApPassword = jsonObj["apPassword"].is<const char *>() ? jsonObj["apPassword"].as<String>() : Wlan_GetApPassword();
+	if (!Wlan_ValidateApPassword(strApPassword)) {
+		Log_Println("AP password validation failed", LOGLEVEL_ERROR);
+		request->send(400, "text/plain; charset=utf-8", "AP password validation failed");
+		return;
+	}
+	// minutes the AP stays open before auto-closing; 0 = never close automatically
+	uint32_t apTimeoutMinutes = jsonObj["apTimeout"] | Wlan_GetApTimeoutMinutes();
+
 	bool succ = Wlan_SetHostname(strHostname);
+	succ = succ && Wlan_SetApSSID(strApSSID);
+	succ = succ && Wlan_SetApPassword(strApPassword);
+	succ = succ && Wlan_SetApTimeoutMinutes(apTimeoutMinutes);
 	if (succ) {
 		Log_Println("WiFi configuration saved.", LOGLEVEL_NOTICE);
 		request->send(200, "text/plain; charset=utf-8", strHostname);
@@ -2142,20 +2712,24 @@ void handlePostWiFiConfig(AsyncWebServerRequest *request, JsonVariant &json) {
 }
 
 static bool tagIdToJSON(const String tagId, JsonObject entry) {
-	String s = gPrefsRfid.getString(tagId.c_str(), "-1"); // Try to lookup rfidId in NVS
-	if (!s.compareTo("-1")) {
+	String s = gPrefsRfid.getString(tagId.c_str(), ""); // Try to lookup rfidId in NVS
+	if (s.length() == 0 || s == "-1") {
 		return false;
 	}
-	char _file[255];
+	char _file[256] = {0};
 	uint32_t _lastPlayPos = 0;
 	uint16_t _trackLastPlayed = 0;
 	uint32_t _mode = 1;
-	char *token;
+
+	char s_buf[512];
+	strncpy(s_buf, s.c_str(), sizeof(s_buf) - 1);
+	s_buf[sizeof(s_buf) - 1] = '\0';
+
+	char *token = strtok(s_buf, stringDelimiter);
 	uint8_t i = 1;
-	token = strtok((char *) s.c_str(), stringDelimiter);
 	while (token != NULL) { // Try to extract data from string after lookup
 		if (i == 1) {
-			strncpy(_file, token, sizeof(_file) / sizeof(_file[0]));
+			strncpy(_file, token, sizeof(_file) - 1);
 		} else if (i == 2) {
 			_lastPlayPos = strtoul(token, NULL, 10);
 		} else if (i == 3) {
@@ -2174,6 +2748,25 @@ static bool tagIdToJSON(const String tagId, JsonObject entry) {
 		entry["playMode"] = _mode;
 		entry["lastPlayPos"] = _lastPlayPos;
 		entry["trackLastPlayed"] = _trackLastPlayed;
+		if (_mode == MEDIAHUB) {
+			// A MEDIAHUB assignment holds nothing but the hub address, so on its own
+			// it tells the user nothing about what the card actually plays. The
+			// manifest cached from the last successful play does - add what it knows,
+			// and split the raw "mediahub://http://host:port" into the plain base URL
+			// so the web interface can match it against the registered hubs and show
+			// their name instead.
+			JsonObject hubObj = entry["mediahub"].to<JsonObject>();
+			if (MediaHub_IsMediaHubPath(_file)) {
+				hubObj["base"] = _file + strlen(MediaHub_PathPrefix);
+			}
+			MediaHubCardInfo info;
+			if (MediaHub_GetCachedCardInfo(tagId.c_str(), info)) {
+				hubObj["name"] = info.name;
+				hubObj["playMode"] = info.playMode;
+				hubObj["isWebstream"] = info.isWebstream;
+				hubObj["stale"] = info.stale;
+			}
+		}
 	}
 	return true;
 }
@@ -2221,7 +2814,6 @@ static void handleGetRFIDRequest(AsyncWebServerRequest *request) {
 	bool idsOnly = request->hasParam("ids-only");
 
 	std::vector<String> nvsKeys {};
-	static size_t nvsIndex;
 	nvsKeys.clear();
 	// Dumps all RFID-keys from NVS into key array
 	listNVSKeys("rfidTags", &nvsKeys, DumpNvsToArrayCallback);
@@ -2231,9 +2823,8 @@ static void handleGetRFIDRequest(AsyncWebServerRequest *request) {
 		return;
 	}
 	// construct chunked repsonse
-	nvsIndex = 0;
 	AsyncWebServerResponse *response = request->beginChunkedResponse("application/json",
-		[nvsKeys = std::move(nvsKeys), idsOnly](uint8_t *buffer, size_t maxLen, size_t index) -> size_t {
+		[nvsKeys = std::move(nvsKeys), idsOnly, nvsIndex = size_t(0)](uint8_t *buffer, size_t maxLen, size_t index) mutable -> size_t {
 			maxLen = maxLen >> 1; // some sort of bug with actual size available, reduce the len
 			size_t len = 0;
 			String json;
@@ -2292,12 +2883,9 @@ static void handlePostRFIDRequest(AsyncWebServerRequest *request, JsonVariant &j
 		request->send(500, "text/plain; charset=utf-8", "/rfid (POST): Invalid playMode or modId");
 		return;
 	}
-	char rfidString[275];
-	snprintf(rfidString, sizeof(rfidString) / sizeof(rfidString[0]), "%s%s%s0%s%u%s0", stringDelimiter, _fileOrUrlAscii, stringDelimiter, stringDelimiter, _playModeOrModId, stringDelimiter);
-	gPrefsRfid.putString(tagId.c_str(), rfidString);
-
-	String s = gPrefsRfid.getString(tagId.c_str(), "-1");
-	if (s.compareTo(rfidString)) {
+	const bool assignmentSaved = Rfid_SaveAssignment(tagId.c_str(), _fileOrUrlAscii, _playModeOrModId);
+	Rfid_ResetLastTag(); // The tag means something else now: make sure re-applying it is not deduped away
+	if (!assignmentSaved) {
 		request->send(500, "text/plain; charset=utf-8", "/rfid (POST): cannot save assignment to NVS");
 		return;
 	}
@@ -2325,7 +2913,19 @@ static void handleDeleteRFIDRequest(AsyncWebServerRequest *request) {
 			// stop playback, tag to delete is in use
 			Cmd_Action(CMD_STOP);
 		}
-		if (gPrefsRfid.remove(tagId.c_str())) {
+		// MediaHub cascade (concept §13.1): the NVS entry's path field starts
+		// with "mediahub://" for MediaHub-managed cards. Checked - and cleaned
+		// up - before the NVS entry itself is removed below: if the cleanup
+		// fails, the NVS entry is deliberately left in place so a retry can
+		// still recognize the card as MediaHub-managed and try again. Removing
+		// the NVS entry unconditionally would lose that marker on a partial
+		// failure, orphaning the local media/manifest files forever.
+		const String nvsValue = gPrefsRfid.getString(tagId.c_str(), "");
+		const bool isMediaHubCard = nvsValue.startsWith(String(stringDelimiter) + MediaHub_PathPrefix);
+		const bool mediaHubCleanupOk = !isMediaHubCard || MediaHub_DeleteCard(tagId.c_str());
+
+		if (mediaHubCleanupOk && gPrefsRfid.remove(tagId.c_str())) {
+			Rfid_ResetLastTag(); // The tag means nothing now: make sure re-applying it is not deduped away
 			Log_Printf(LOGLEVEL_INFO, "/rfid (DELETE): tag %s removed successfuly", tagId);
 			request->send(200, "text/plain; charset=utf-8", tagId + " removed successfuly");
 		} else {
@@ -2335,6 +2935,50 @@ static void handleDeleteRFIDRequest(AsyncWebServerRequest *request) {
 	} else {
 		Log_Printf(LOGLEVEL_DEBUG, "/rfid (DELETE): tag %s not exists", tagId);
 		request->send(404, "text/plain; charset=utf-8", "error removing tag from NVS: Tag not exists");
+	}
+}
+
+// Registered MediaHub servers (concept §5.1): pure Web-UI enrollment
+// convenience, never read by the runtime playback flow.
+static void handleGetMediaHubServers(AsyncWebServerRequest *request) {
+	AsyncJsonResponse *response = new AsyncJsonResponse(true);
+	JsonArray arr = response->getRoot();
+	for (const MediaHubServer &server : MediaHub_GetServers()) {
+		JsonObject obj = arr.add<JsonObject>();
+		obj["name"] = server.name;
+		obj["hostPort"] = server.hostPort;
+		obj["https"] = server.https;
+	}
+	response->setLength();
+	request->send(response);
+}
+
+static void handlePostMediaHubServers(AsyncWebServerRequest *request, JsonVariant &json) {
+	const char *name = json["name"].as<const char *>();
+	const char *hostPort = json["hostPort"].as<const char *>();
+	const bool https = json["https"] | false;
+	if (!name || !hostPort || strlen(name) == 0 || strlen(hostPort) == 0) {
+		request->send(400, "text/plain; charset=utf-8", "error adding media server");
+		return;
+	}
+	if (MediaHub_SaveServer(name, hostPort, https)) {
+		request->send(200, "text/plain; charset=utf-8", name);
+	} else {
+		request->send(500, "text/plain; charset=utf-8", "error adding media server");
+	}
+}
+
+static void handleDeleteMediaHubServers(AsyncWebServerRequest *request) {
+	if (!request->hasParam("name")) {
+		request->send(400, "text/plain; charset=utf-8", "missing parameter: name");
+		return;
+	}
+	const AsyncWebParameter *p = request->getParam("name");
+	const String name = p->value();
+	if (MediaHub_DeleteServer(name)) {
+		request->send(200, "text/plain; charset=utf-8", name);
+	} else {
+		request->send(500, "text/plain; charset=utf-8", "error deleting media server");
 	}
 }
 
@@ -2410,13 +3054,15 @@ void Web_DumpSdToNvs(const char *_filename) {
 			while (token != NULL) {
 				if (!count) {
 					count = true;
-					memcpy(nvsEntry[0].nvsKey, token, strlen(token));
-					nvsEntry[0].nvsKey[strlen(token)] = '\0';
+					size_t keyLen = std::min(strlen(token), sizeof(nvsEntry[0].nvsKey) - 1);
+					memcpy(nvsEntry[0].nvsKey, token, keyLen);
+					nvsEntry[0].nvsKey[keyLen] = '\0';
 				} else {
 					count = false;
 					if (isUtf8) {
-						memcpy(nvsEntry[0].nvsEntry, token, strlen(token));
-						nvsEntry[0].nvsEntry[strlen(token)] = '\0';
+						size_t entryLen = std::min(strlen(token), sizeof(nvsEntry[0].nvsEntry) - 1);
+						memcpy(nvsEntry[0].nvsEntry, token, entryLen);
+						nvsEntry[0].nvsEntry[entryLen] = '\0';
 					} else {
 						convertAsciiToUtf8(String(token), nvsEntry[0].nvsEntry, sizeof(nvsEntry[0].nvsEntry));
 					}
@@ -2433,6 +3079,7 @@ void Web_DumpSdToNvs(const char *_filename) {
 	}
 
 	Led_SetPause(false);
+	Rfid_ResetLastTag(); // Tags may mean something else now: make sure re-applying one is not deduped away
 	Log_Printf(LOGLEVEL_NOTICE, importCountNokNvs, invalidCount);
 	tmpFile.close();
 	gFSystem.remove(_filename);
@@ -2554,7 +3201,7 @@ static void handleCoverImageRequest(AsyncWebServerRequest *request) {
 		coverFile.close();
 		return;
 	}
-	Log_Printf(LOGLEVEL_NOTICE, "serve cover image (%s): %s", mimeType, coverFile.name());
+	Log_Printf(LOGLEVEL_NOTICE, "serve cover image (%s): %s", mimeType, gFSystem.name(coverFile).c_str());
 
 	int imageSize = gPlayProperties.coverFileSize;
 	AsyncWebServerResponse *response = request->beginChunkedResponse(mimeType, [coverFile, imageSize](uint8_t *buffer, size_t maxLen, size_t index) -> size_t {
@@ -2575,4 +3222,95 @@ static void handleCoverImageRequest(AsyncWebServerRequest *request) {
 	});
 	response->addHeader("Cache-Control", "no-cache, must-revalidate");
 	request->send(response);
+}
+
+// Returns the current Bluetooth headphone connection state.
+// This is intentionally a normal HTTP endpoint so opening/reloading the web UI
+// does not depend on having witnessed the A2DP connection event via websocket.
+static void handleBluetoothStatusRequest(AsyncWebServerRequest *request) {
+#ifdef BLUETOOTH_ENABLE
+	AsyncJsonResponse *response = new AsyncJsonResponse(false);
+	JsonObject object = response->getRoot();
+
+	String name;
+	String address;
+	const bool connected = Bluetooth_GetConnectedSourceInfo(name, address);
+	object["connected"] = connected;
+
+	if (connected) {
+		if (address.length() > 0) {
+			object["address"] = address;
+		}
+		if (name.length() > 0) {
+			object["name"] = name;
+		}
+	}
+
+	response->setLength();
+	request->send(response);
+#else
+	request->send(200, "application/json", "{\"connected\":false}");
+#endif
+}
+
+// Handles Bluetooth scan requests
+static void handleBluetoothScanRequest(AsyncWebServerRequest *request) {
+#ifdef BLUETOOTH_ENABLE
+	if (System_GetOperationMode() != OPMODE_BLUETOOTH_SOURCE) {
+		request->send(400, "text/plain", "Bluetooth source mode not active.");
+		return;
+	}
+
+	Bluetooth_StartScan();
+	Web_SendWebsocketData(0, WebsocketCodeType::BluetoothScanInProgress);
+	request->send(200);
+#else
+	request->send(400, "text/plain", "Bluetooth is not enabled.");
+#endif
+}
+
+// Handles Bluetooth results request
+static void handleBluetoothResultsRequest(AsyncWebServerRequest *request) {
+#ifdef BLUETOOTH_ENABLE
+	std::vector<ScannedBluetoothDevice> devices = Bluetooth_GetScannedDevices();
+
+	JsonDocument doc;
+	JsonArray jsonArray = doc.to<JsonArray>();
+
+	for (const auto &device : devices) {
+		JsonObject obj = jsonArray.add<JsonObject>();
+		obj["name"] = device.name;
+		char addr_str[18];
+		sprintf(addr_str, "%02X:%02X:%02X:%02X:%02X:%02X",
+			device.address[0], device.address[1], device.address[2],
+			device.address[3], device.address[4], device.address[5]);
+		obj["address"] = addr_str;
+		obj["rssi"] = device.rssi;
+	}
+
+	String output;
+	serializeJson(doc, output);
+	request->send(200, "application/json", output);
+#else
+	request->send(400, "text/plain", "Bluetooth is not enabled.");
+#endif
+}
+
+// Handles Bluetooth connect requests
+static void handleBluetoothConnectRequest(AsyncWebServerRequest *request, JsonVariant &json) {
+#ifdef BLUETOOTH_ENABLE
+	if (System_GetOperationMode() != OPMODE_BLUETOOTH_SOURCE) {
+		request->send(400, "text/plain", "Bluetooth source mode not active.");
+		return;
+	}
+
+	String addressStr = json["address"].as<String>();
+	esp_bd_addr_t address;
+	sscanf(addressStr.c_str(), "%hhX:%hhX:%hhX:%hhX:%hhX:%hhX",
+		&address[0], &address[1], &address[2], &address[3], &address[4], &address[5]);
+	Bluetooth_ConnectToAddress(address);
+	request->send(200, "text/plain", "Connecting to device.");
+#else
+	request->send(400, "text/plain", "Bluetooth is not enabled.");
+#endif
 }

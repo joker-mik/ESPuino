@@ -14,8 +14,10 @@
 #include "System.h"
 #include "Wlan.h"
 
+#include <algorithm>
+
 static void Cmd_HandleSleepAction(bool enable, const char *enLogMsg, const char *enMqttMsg) {
-	Led_SetNightmode(enable);
+	System_SetNightmode(enable);
 	if (enable) {
 		Log_Println(enLogMsg, LOGLEVEL_INFO);
 #ifdef MQTT_ENABLE
@@ -129,16 +131,20 @@ void Cmd_Action(const uint16_t mod) {
 
 			gPlayProperties.sleepAfterCurrentTrack = false;
 			gPlayProperties.sleepAfterPlaylist = false;
-			gPlayProperties.sleepAfter5Tracks = !gPlayProperties.sleepAfter5Tracks;
 
-			if (gPlayProperties.sleepAfter5Tracks) {
-				if (gPlayProperties.currentTrackNumber + 5 > gPlayProperties.playlist->size()) {
-					// execute a sleep after end of playlist
-					Cmd_Action(CMD_SLEEP_AFTER_END_OF_PLAYLIST);
-					break;
-				}
+			// Drive playUntilTrackNumber -- the only flag AudioPlayer_Loop() actually acts on for
+			// "sleep after N tracks"; the old sleepAfter5Tracks flag was written but never read, so this
+			// modification card never triggered a sleep. Same semantics as the MQTT EO5T command.
+			if (gPlayProperties.playUntilTrackNumber > 0) {
+				gPlayProperties.playUntilTrackNumber = 0; // reapplying the card toggles it off
+			} else if ((gPlayProperties.playlist->size() - 1) >= (gPlayProperties.currentTrackNumber + 5)) {
+				gPlayProperties.playUntilTrackNumber = gPlayProperties.currentTrackNumber + 5;
+			} else {
+				// fewer than 5 tracks left -> fall back to sleep at end of playlist
+				Cmd_Action(CMD_SLEEP_AFTER_END_OF_PLAYLIST);
+				break;
 			}
-			Cmd_HandleSleepAction(gPlayProperties.sleepAfter5Tracks, sleepTimerEO5, "EO5T");
+			Cmd_HandleSleepAction(gPlayProperties.playUntilTrackNumber > 0, sleepTimerEO5, "EO5T");
 			System_IndicateOk();
 			break;
 		}
@@ -182,8 +188,13 @@ void Cmd_Action(const uint16_t mod) {
 		}
 
 		case CMD_DIMM_LEDS_NIGHTMODE: {
-			Led_ToggleNightmode();
+			System_ToggleNightmode();
 			System_IndicateOk();
+			break;
+		}
+
+		case CMD_TOGGLE_AMBIENT_LIGHT: {
+			Led_ToggleAmbientLight();
 			break;
 		}
 
@@ -322,24 +333,24 @@ void Cmd_Action(const uint16_t mod) {
 		}
 
 		case CMD_VOLUMEINIT: {
-			AudioPlayer_SetVolume(AudioPlayer_GetInitVolume(), true);
+			AudioPlayer_SetVolume(AudioPlayer_GetInitVolume());
 			break;
 		}
 
 		case CMD_VOLUMEUP: {
 			if ((OPMODE_NORMAL == System_GetOperationMode()) || (OPMODE_BLUETOOTH_SOURCE == System_GetOperationMode())) {
-				AudioPlayer_SetVolume(AudioPlayer_GetCurrentVolume() + 1, true);
+				AudioPlayer_SetVolume(AudioPlayer_GetCurrentVolume() + 1);
 			} else {
-				Bluetooth_SetVolume(AudioPlayer_GetCurrentVolume() + 1, true);
+				Bluetooth_SetVolume(Bluetooth_GetCurrentVolume() + 1);
 			}
 			break;
 		}
 
 		case CMD_VOLUMEDOWN: {
 			if ((OPMODE_NORMAL == System_GetOperationMode()) || (OPMODE_BLUETOOTH_SOURCE == System_GetOperationMode())) {
-				AudioPlayer_SetVolume(AudioPlayer_GetCurrentVolume() - 1, true);
+				AudioPlayer_SetVolume(AudioPlayer_GetCurrentVolume() - 1);
 			} else {
-				Bluetooth_SetVolume(AudioPlayer_GetCurrentVolume() - 1, true);
+				Bluetooth_SetVolume(Bluetooth_GetCurrentVolume() - 1);
 			}
 			break;
 		}
@@ -364,16 +375,40 @@ void Cmd_Action(const uint16_t mod) {
 		}
 
 		case CMD_SEEK_FORWARDS: {
-			gPlayProperties.seekmode = SEEK_FORWARDS;
+			// Accumulate rather than set a flag: the flag was a single overwrite-able enum consumed once per
+			// audio-loop iteration, so N detents of a fast rotary spin collapsed into a single jump.
+			// Read per use (like rotSeekStep in RotaryEncoder.cpp) so a change in the web UI applies at once.
+			AudioPlayer_AddSeekOffset(static_cast<int16_t>(gPrefsSettings.getUChar("jumpOffset", SEEK_STEP_BUTTON_DEFAULT)));
 			break;
 		}
 
 		case CMD_SEEK_BACKWARDS: {
-			gPlayProperties.seekmode = SEEK_BACKWARDS;
+			AudioPlayer_AddSeekOffset(-static_cast<int16_t>(gPrefsSettings.getUChar("jumpOffset", SEEK_STEP_BUTTON_DEFAULT)));
+			break;
+		}
+
+		case CMD_SEEK_PREVIEW: {
+			// Rotary-gesture-only: RotaryEncoder.cpp intercepts this command directly (it needs the raw,
+			// bidirectional detent delta to move a preview target, not a single fire-and-forget action) and
+			// never dispatches it here. This case only exists so an unexpected direct dispatch (e.g. a
+			// misconfigured short/long-press assignment) is a silent no-op instead of falling into "unknown
+			// command" below.
+			break;
+		}
+
+		case CMD_BRIGHTNESS_UP:
+		case CMD_BRIGHTNESS_DOWN: {
+			// Led_SetBrightness() takes a uint8_t and does not bounds-check, so clamping is the caller's job:
+			// brightness 2 minus a step would otherwise wrap to ~255 and blast a dark room at full power.
+			const int16_t step = (mod == CMD_BRIGHTNESS_UP) ? LED_BRIGHTNESS_STEP : -static_cast<int16_t>(LED_BRIGHTNESS_STEP);
+			const int16_t target = static_cast<int16_t>(Led_GetBrightness()) + step;
+			Led_SetBrightness(static_cast<uint8_t>(std::clamp<int16_t>(target, LED_BRIGHTNESS_MIN, 255)));
+			Log_Printf(LOGLEVEL_INFO, "LED-brightness: %u", Led_GetBrightness());
 			break;
 		}
 
 		case CMD_STOP: {
+			AudioPlayer_SeekPreviewCancel(); // don't let a stopped track's leftover preview commit onto whatever plays next
 			AudioPlayer_SetTrackControl(STOP);
 			break;
 		}

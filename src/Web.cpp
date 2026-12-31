@@ -180,6 +180,8 @@ static void freeUploadBuffersWhenIdle() {
 
 // How long the upload handler waits for the storage task (a free buffer, the end of the last write)
 static constexpr uint32_t uploadWaitTimeoutMs = 30000;
+// A longer wait for a free buffer is logged: it tells a slow SD card from data that arrives late (WiFi, client)
+static constexpr uint32_t uploadSlowSdLogMs = 1000;
 
 // Waits until the storage task has emptied the buffer to write next. Returns false if the upload was
 // aborted or the buffer didn't get free in time (the upload is aborted then).
@@ -198,6 +200,10 @@ static bool waitForUploadBuffer() {
 		}
 		esp_task_wdt_reset();
 		vTaskDelay(2u);
+	}
+	const uint32_t waitedMs = millis() - start;
+	if (waitedMs >= uploadSlowSdLogMs) {
+		Log_Printf(LOGLEVEL_NOTICE, "Upload waited %" PRIu32 " ms for the SD card", waitedMs);
 	}
 	return true;
 }
@@ -1518,6 +1524,8 @@ static void settingsToJSON(JsonObject obj, const String section) {
 		genSettings["maxVolumeSp"].set(AUDIOPLAYER_VOLUME_MAX);
 		genSettings["maxVolumeHp"].set(18u); // gPrefsSettings.getUInt("maxVolumeHp", 0));
 		genSettings["sleepInactivity"].set(10u); // System_MaxInactivityTime
+		genSettings["jumpOffset"].set(SEEK_STEP_BUTTON_DEFAULT); // seconds per button press when seeking
+		genSettings["rotSeekStep"].set(SEEK_STEP_ROTARY_DEFAULT); // seconds per detent when seeking via a rotary gesture
 		genSettings["playMono"].set(false); // PLAY_MONO_SPEAKER
 		genSettings["savePosShutdown"].set(false); // SAVE_PLAYPOS_BEFORE_SHUTDOWN
 		genSettings["savePosRfidChge"].set(false); // SAVE_PLAYPOS_WHEN_RFID_CHANGE
@@ -1621,6 +1629,42 @@ static void settingsToJSON(JsonObject obj, const String section) {
 		batSettings["warnSoundFile"].set("");
 	#endif
 		batSettings["voltageCheckInterval"].set(s_batteryCheckInterval);
+#endif
+		// Passwords are write-only: only report whether one is stored, so a reset keeps it untouched
+		JsonObject wifiSettings = defaultsObj["wifi"].to<JsonObject>();
+		wifiSettings["hostname"] = "ESPuino";
+		wifiSettings["maxHostnameLength"].set(hostnameMaxLength);
+		wifiSettings["scanOnStart"].set(false);
+		wifiSettings["apSSID"] = "ESPuino";
+		wifiSettings["apPasswordSet"].set(Wlan_GetApPassword().length() > 0);
+		wifiSettings["apTimeout"].set(5);
+#ifdef FTP_ENABLE
+		JsonObject ftpSettings = defaultsObj["ftp"].to<JsonObject>();
+		ftpSettings["username"] = "esp32"; // see Ftp.cpp
+		ftpSettings["passwordSet"].set(gPrefsSettings.getString("ftppassword", "").length() > 0);
+		ftpSettings["maxUserLength"].set(ftpUserLength - 1);
+		ftpSettings["maxPwdLength"].set(ftpPasswordLength - 1);
+#endif
+#ifdef MQTT_ENABLE
+		JsonObject mqttSettings = defaultsObj["mqtt"].to<JsonObject>();
+		String macPlain = Wlan_GetMacAddress();
+		macPlain.replace(":", "");
+		macPlain.toUpperCase();
+		mqttSettings["enable"].set(false);
+		mqttSettings["macAddressPlain"] = macPlain;
+		mqttSettings["clientID"] = device_id; // see settings.h
+		mqttSettings["deviceId"] = device_id;
+		mqttSettings["baseTopic"] = base_topic;
+		mqttSettings["server"] = "";
+		mqttSettings["port"].set(1883);
+		mqttSettings["username"] = "";
+		mqttSettings["passwordSet"].set(gPrefsSettings.getString("mqttPassword", "").length() > 0);
+		mqttSettings["maxUserLength"].set(mqttUserLength - 1);
+		mqttSettings["maxPwdLength"].set(mqttPasswordLength - 1);
+		mqttSettings["maxClientIdLength"].set(mqttClientIdLength - 1);
+		mqttSettings["maxServerLength"].set(mqttServerLength - 1);
+		mqttSettings["maxBaseTopicLength"].set(mqttBaseTopicLength - 1);
+		mqttSettings["maxDeviceIdLength"].set(mqttDeviceIdLength - 1);
 #endif
 	}
 	// MediaHub
@@ -2077,6 +2121,12 @@ static void explorerHandleFileUpload(AsyncWebServerRequest *request, uint8_t *da
 		}
 		uploadAborted = false;
 		const uint32_t generation = ++uploadGeneration;
+
+		// The web server closes a connection that delivers no data for 3 s while a request is still coming
+		// in. On WiFi a few lost packets in a row are enough for such a gap, as TCP doubles its retransmission
+		// interval each time, and the upload was aborted although the connection would have recovered. Give
+		// it the time the storage task and the waits in here allow as well.
+		request->client()->setRxTimeout(uploadWaitTimeoutMs / 1000);
 
 		String filePath = "/";
 		if (request->hasParam("path")) {
